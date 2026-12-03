@@ -12,8 +12,8 @@ sender or conversation remain separate. No subject or sender search is required.
 
 Step 3A adds Agent 1's intake preview, using Groq or an explicitly offline mock
 demo. It creates temporary cases in memory and links identifiable follow-ups.
-Permanent storage, customer acknowledgments, Agent 2 classification, Agent 3
-routing, workers, and a frontend remain for later steps. Keep all demos fictional
+Step 3B adds persistent case tracking in an existing Google Sheets workbook.
+Customer acknowledgments, Agent 2 classification, Agent 3 routing, workers, and a frontend remain for later steps. Keep all demos fictional
 and real complaint data out of this public repository.
 
 ## macOS setup
@@ -296,6 +296,155 @@ request parameters. Tests use fictional content and mocks; they make no real
 Groq calls. The offline acceptance scenario was verified. Real Groq decisions
 still require your local key and a live preview run; no live model behavior is
 claimed by these tests.
+
+## Step 3B: persistent case tracking in Google Sheets
+
+This milestone builds on the local Step 3A commit. Preview, demo, and inbox
+commands still work as before. Only `intake --save` writes decisions and original
+messages to your existing workbook; `sheets init` sets up its tracking tabs.
+
+### Authorize the existing workbook on macOS
+
+1. Activate the environment and ensure the package is installed:
+
+   ```sh
+   cd /Users/shomritasingha/Documents/bank-llc-complaint-router
+   source .venv/bin/activate
+   python -m pip install -e .
+   ```
+
+2. In the **same Google Cloud project** as your existing Desktop OAuth client,
+   open **APIs & Services → Library → Google Sheets API → Enable**. Keep Gmail
+   API enabled. Do not create a replacement desktop client.
+3. Open **Google Auth platform → Data Access → Add or Remove Scopes**. Keep
+   `https://www.googleapis.com/auth/gmail.readonly` and add
+   `https://www.googleapis.com/auth/spreadsheets`. Save the configuration.
+   In **Audience → Test users**, ensure the demo account is listed while the
+   app is External/Testing. Workspace accounts may need administrator approval.
+4. Ensure that demo account has **Editor** access to your existing workbook.
+   The Sheets scope permits editing spreadsheets accessible to that account;
+   the app targets only the ID you configure. See Google's
+   [Sheets authorization scopes](https://developers.google.com/workspace/sheets/api/scopes).
+5. Edit your existing `.env` locally; do not replace it with `.env.example`:
+
+   ```sh
+   nano .env
+   ```
+
+   Add or update only `GOOGLE_SHEETS_SPREADSHEET_ID=YOUR_WORKBOOK_ID`. Use the
+   string between `/d/` and `/edit` in the workbook URL, not the full URL or a
+   tab's `gid`. Preserve your existing Groq key and model settings. The committed
+   `.env.example` contains only blank secret/ID placeholders.
+6. Verify all local secret and recovery paths are ignored and untracked:
+
+   ```sh
+   git check-ignore -v .env config/gmail/credentials.json config/gmail/token.json config/sheets/token.json config/sheets/state/probe/pending.json
+   git ls-files -- .env config/gmail/credentials.json config/gmail/token.json config/sheets
+   ```
+
+   The first command must show rules for every path; the second must print
+   nothing. `config/` already ignores the Sheets token and recovery state.
+7. Initialize the tabs:
+
+   ```sh
+   python -m complaint_router sheets init
+   ```
+
+   On first use, choose the **same demo Google account** in the browser and
+   grant Sheets read/write consent. The existing desktop client at
+   `config/gmail/credentials.json` is reused. The new token is stored separately
+   at **`config/sheets/token.json`** with private permissions. The Gmail token at
+   `config/gmail/token.json` is never changed or replaced; Gmail stays read-only.
+   Subsequent runs refresh/reuse the Sheets token. If Sheets consent expires or
+   is revoked, remove **only** `config/sheets/token.json`, then run init again.
+
+`sheets init` creates `Email Log` and `Complaint Summary` with their headers if
+missing. Run it twice to confirm setup; it leaves existing tracking rows and
+unrelated tabs intact. A named tracking tab with incompatible headers causes a
+clear error rather than overwriting existing data. After an initialization
+timeout, rerun init: metadata is re-read before any missing tabs are created.
+
+### Save intake decisions
+
+This sends selected email content and the sender's stored open-case context to
+Groq, and saves original message text and decisions in your configured workbook.
+Use your dedicated demo inbox and workbook with fictional data.
+
+```sh
+python -m complaint_router intake --save --limit 10
+```
+
+The newest N inbox messages are selected and processed oldest first. Before a
+Groq call, the app checks `Email Log` for that Gmail message ID. Completed emails
+are skipped without a model call. Sender-specific open cases and their prior
+linked messages come from Sheets, including complaints outside this Gmail batch.
+Cases with status `OPEN`, `IN_PROGRESS`, or `PENDING` are candidates; `CLOSED`
+and other statuses are excluded. Gmail account is recorded to keep inboxes apart.
+
+NEW_COMPLAINT creates a permanent `CASE-` reference and case row. IDs are
+deterministically generated in Python from workbook, Gmail account, and the
+original Gmail message ID, so retries keep the same reference. FOLLOW_UP must
+reference a supplied open candidate; it links to that permanent ID and advances
+last activity without creating another case. GENERAL_INQUIRY, UNRELATED, and
+NEEDS_CLARIFICATION only create an email log row. Failed model responses or
+provider calls create no rows and remain eligible for retry.
+
+| Tab | Columns |
+| --- | --- |
+| Email Log | Gmail Message ID, Thread ID, Received Time, Sender, Subject, Original Message, Intake Decision, Reason, Linked Case ID, Gmail Account |
+| Complaint Summary | Case ID, Sender, Issue Description, Status, Opened Time, Last Activity, Gmail Account |
+
+Original Message is the decoded body used by Agent 1 (plain text preferred,
+HTML converted to text, attachments skipped), with subject and sender stored
+separately. Issue Description is a short extract from the initial complaint,
+not a claim that the bank verified it. Times are UTC ISO timestamps. Every
+written cell uses explicit `stringValue`, so formula-like email text stays
+literal. Bodies beyond Sheets' 50,000-character cell limit are reported as
+errors rather than silently truncated or marked processed.
+
+The terminal summarizes newly logged emails, new cases, linked follow-ups,
+previously processed messages, recovered writes, and errors. Exit status is 1
+when any item fails. Recovery counts are separate from new rows in that run.
+
+### Safe retry and recovery
+
+Each email's log row and case creation/activity update are written together in
+one [atomic Sheets batch](https://developers.google.com/workspace/sheets/api/guides/batchupdate).
+Before sending, the app durably saves a private journal in
+`config/sheets/state/<workbook-hash>/pending.json`, containing the validated
+decision and exact target rows. A failed or uncertain write stops that save
+batch. Rerun the same command on the same Mac: recovery replays those **same
+cells** without another Groq call or new case ID, then checks the message log.
+It never retries an append operation. Keep the journal until the app clears it;
+it may contain fictional message text and is Git-ignored.
+
+This demo supports **one writer per workbook**. A local lock prevents overlapping
+commands on the same Mac. Do not run writers on multiple Macs, delete recovery
+state, or sort/insert/delete rows in the managed tabs during saves or recovery.
+Use filter views for inspection. If a pending target row was externally changed,
+the app stops without overwriting it; preserve the journal and review the row
+locally. Sheets has no compare-and-set transaction for concurrent independent
+writers, so cross-Mac coordination is outside this milestone.
+
+### Verify Step 3B
+
+```sh
+python -m unittest discover -s tests -v
+python -m pip check
+```
+
+Mocked tests cover the five-email scenario (two complaints, one follow-up, one
+general inquiry, one unrelated), a second run with zero new rows and zero model
+calls, and a restarted process linking a new follow-up to a permanent case from
+Sheets. They also cover atomic-write timeouts before/after acceptance, recovery,
+literal formula-like text, initialization twice, and separate OAuth tokens.
+The existing inbox, preview, and demo tests are included.
+
+These checks use fake Sheets and Groq services. No live workbook write is
+claimed by the test suite. After your local Sheets consent, run init and save,
+inspect both tabs, then rerun save to verify the printed skip count against your
+actual demo workbook. Acknowledgment emails, routing, and a dashboard remain
+outside this milestone.
 
 ## Team workflow
 

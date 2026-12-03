@@ -23,16 +23,27 @@ def main() -> int:
     mode = intake.add_mutually_exclusive_group(required=True)
     mode.add_argument("--preview", action="store_true", help="Send demo Gmail content to Groq")
     mode.add_argument("--demo", action="store_true", help="Run six offline MOCK fixtures")
+    mode.add_argument("--save", action="store_true", help="Persist intake decisions in Google Sheets")
     intake.add_argument("--limit", type=positive_limit, default=10,
-                        help="Newest inbox messages for live preview (default: 10)")
+                        help="Newest inbox messages for live preview/save (default: 10)")
+    sheets = commands.add_parser("sheets", help="Set up persistent case tracking")
+    sheets.add_subparsers(dest="sheets_command", required=True).add_parser("init", help="Create tracking tabs safely")
     args = parser.parse_args()
     if args.command is None:
         print("Bank LLC complaint router is ready.")
         return 0
     if args.command == "intake":
+        if args.save:
+            from complaint_router.intake_save import save_command
+
+            return save_command(args.limit)
         from complaint_router.intake_command import run_intake
 
         return run_intake(demo=args.demo, limit=args.limit)
+    if args.command == "sheets":
+        from complaint_router.intake_save import sheets_command
+
+        return sheets_command()
 
     from complaint_router.gmail_auth import connect
     from complaint_router.inbox import run_checks, timestamp

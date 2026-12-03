@@ -276,4 +276,4 @@ class IntakeCliTests(unittest.TestCase):
     def test_env_ignored_but_example_publishable(self):
         self.assertEqual(subprocess.run(["git", "check-ignore", "--quiet", ".env"]).returncode, 0)
         self.assertEqual(subprocess.run(["git", "check-ignore", "--quiet", ".env.example"]).returncode, 1)
-        self.assertEqual(Path(".env.example").read_text(), "GROQ_API_KEY=\nINTAKE_MODEL=openai/gpt-oss-120b\n")
+        self.assertEqual(Path(".env.example").read_text(), "GROQ_API_KEY=\nINTAKE_MODEL=openai/gpt-oss-120b\nGOOGLE_SHEETS_SPREADSHEET_ID=\n")
