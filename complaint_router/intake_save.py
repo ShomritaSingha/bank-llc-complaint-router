@@ -7,10 +7,27 @@ from complaint_router.intake import DECISIONS, ProcessingError, display_text, va
 from complaint_router.sheets_store import CASES, LOG, SheetsStore, workbook_lock
 
 
-def run_saved(emails, provider, store, account):
+def run_saved(emails, provider, store, account, get_classifier=None):
     counts = Counter(logged=0, cases=0, followups=0, skipped=0, errors=0, recovered=0)
     print(f"Provider: {display_text(provider.name)} | Model: {display_text(provider.model)}", flush=True)
     print("SAVE mode: Gmail remains read-only; decisions and original messages are stored in Sheets.", flush=True)
+    handoff = None
+    if get_classifier is not None:
+        from complaint_router.classify_graph import build_handoff
+
+        handoff = build_handoff(store, get_classifier)
+
+    def classify_saved(message_id, case_id, decision):
+        if handoff is None or decision not in ("NEW_COMPLAINT", "FOLLOW_UP") or not case_id:
+            return
+        try:
+            output = handoff.invoke({"message_id": message_id, "case_id": case_id, "decision": decision})
+            counts["agent2_" + output["result"]] += 1
+        except Exception as error:
+            counts["classification_errors"] += 1
+            counts["errors"] += 1
+            detail = str(error) if isinstance(error, ProcessingError) else "Provider or Sheets request failed; retry classification."
+            print(f"Agent 2 ERROR: {case_id} | {detail}", file=sys.stderr, flush=True)
     try:
         if store.recover():
             counts["recovered"] += 1
@@ -30,6 +47,9 @@ def run_saved(emails, provider, store, account):
                         raise ProcessingError("Existing email references a missing or mismatched case; review workbook consistency.")
                     counts["skipped"] += 1
                     print(f"SKIPPED previously processed: {display_text(email.subject)}", flush=True)
+                    classify_saved(email.message_id, existing[8], existing[6])
+                    if store.pending.exists():
+                        break
                     continue
                 if not email.sender or "@" not in email.sender:
                     raise ProcessingError("Email has no usable sender address.")
@@ -41,6 +61,10 @@ def run_saved(emails, provider, store, account):
                 counts["followups"] += decision["decision"] == "FOLLOW_UP"
                 print(f"{display_text(email.subject)} | {decision['decision']} | {reference or 'no case'} | "
                       f"{display_text(decision['reason'])}", flush=True)
+                classify_saved(email.message_id, reference, decision["decision"])
+                if store.pending.exists():
+                    print("Pending classification write; stopping until recovery on the next run.", file=sys.stderr)
+                    break
             except Exception as error:
                 counts["errors"] += 1
                 reason = str(error) if isinstance(error, ProcessingError) else (
@@ -56,6 +80,9 @@ def run_saved(emails, provider, store, account):
     print(f"Newly logged emails: {counts['logged']} | New cases: {counts['cases']} | "
           f"Linked follow-ups: {counts['followups']} | Previously processed: {counts['skipped']} | "
           f"Recovered writes: {counts['recovered']} | Errors: {counts['errors']}", flush=True)
+    if handoff is not None:
+        print(f"Agent 2 classified: {counts['agent2_classified']} | Unchanged: {counts['agent2_skipped']} | "
+              f"Classification errors: {counts['classification_errors']}", flush=True)
     return counts
 
 
@@ -91,6 +118,15 @@ def save_command(limit=10):
     from complaint_router.sheets_auth import connect as sheets_connect, spreadsheet_id
 
     provider = None
+    classifier = None
+    def get_classifier():
+        nonlocal classifier
+        if classifier is None:
+            from complaint_router.classify import ClassifyProvider
+
+            classifier = ClassifyProvider()
+            print(f"Agent 2 Provider: Groq (LIVE) | Model: {display_text(classifier.model)}", flush=True)
+        return classifier
     try:
         workbook = spreadsheet_id()
         service = gmail_connect()
@@ -102,7 +138,7 @@ def save_command(limit=10):
             # Recovery is performed by run_saved before any model calls.
             emails = read_newest_emails(service, limit)
             provider = GroqProvider()
-            counts = run_saved(emails, provider, store, account)
+            counts = run_saved(emails, provider, store, account, get_classifier=get_classifier)
         return 1 if counts["errors"] else 0
     except (SetupError, ProcessingError) as error:
         print(f"Save setup failed: {error}", file=sys.stderr)
@@ -119,3 +155,5 @@ def save_command(limit=10):
     finally:
         if provider is not None:
             provider.client.close()
+        if classifier is not None:
+            classifier.client.close()

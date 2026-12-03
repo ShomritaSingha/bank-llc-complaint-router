@@ -28,6 +28,8 @@ def main() -> int:
                         help="Newest inbox messages for live preview/save (default: 10)")
     sheets = commands.add_parser("sheets", help="Set up persistent case tracking")
     sheets.add_subparsers(dest="sheets_command", required=True).add_parser("init", help="Create tracking tabs safely")
+    classify = commands.add_parser("classify", help="Classify saved cases with Agent 2")
+    classify.add_argument("--save", action="store_true", required=True, help="Save validated classification to Sheets")
     args = parser.parse_args()
     if args.command is None:
         print("Bank LLC complaint router is ready.")
@@ -44,6 +46,10 @@ def main() -> int:
         from complaint_router.intake_save import sheets_command
 
         return sheets_command()
+    if args.command == "classify":
+        from complaint_router.classify import classify_command
+
+        return classify_command()
 
     from complaint_router.gmail_auth import connect
     from complaint_router.inbox import run_checks, timestamp

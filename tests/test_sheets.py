@@ -66,7 +66,10 @@ class FakeSheets:
                     values = [cell["userEnteredValue"]["stringValue"] for cell in update["rows"][0]["values"]]
                     while len(tab["rows"]) <= index:
                         tab["rows"].append([])
-                    tab["rows"][index] = values
+                    start = update["start"].get("columnIndex", 0)
+                    row = tab["rows"][index]
+                    row += [""] * max(0, start + len(values) - len(row))
+                    row[start:start + len(values)] = values
             self.tabs = tabs  # Publish the fake batch atomically.
             if failure == "after":
                 raise TimeoutError("fictional response lost after apply")

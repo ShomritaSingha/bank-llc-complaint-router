@@ -13,7 +13,8 @@ sender or conversation remain separate. No subject or sender search is required.
 Step 3A adds Agent 1's intake preview, using Groq or an explicitly offline mock
 demo. It creates temporary cases in memory and links identifiable follow-ups.
 Step 3B adds persistent case tracking in an existing Google Sheets workbook.
-Customer acknowledgments, Agent 2 classification, Agent 3 routing, workers, and a frontend remain for later steps. Keep all demos fictional
+Agent 2 classifies saved cases with supporting evidence. Customer acknowledgments,
+Agent 3 routing, workers, and a frontend remain for later steps. Keep all demos fictional
 and real complaint data out of this public repository.
 
 ## macOS setup
@@ -445,6 +446,125 @@ claimed by the test suite. After your local Sheets consent, run init and save,
 inspect both tabs, then rerun save to verify the printed skip count against your
 actual demo workbook. Acknowledgment emails, routing, and a dashboard remain
 outside this milestone.
+
+## Agent 2: classify saved cases
+
+Agent 2 reads permanent cases from `Complaint Summary` and loads only their
+linked `NEW_COMPLAINT` and `FOLLOW_UP` rows from `Email Log`, in received-time
+order. Matching is by **exact permanent case ID**, not sender, product, or thread:
+two card complaints from one sender remain two separate classification inputs.
+Only linked email subjects, bodies, message IDs, and received times are sent to
+the model; unrelated cases and inferred descriptions are not added as evidence.
+
+Install the new LangGraph dependency in the existing environment:
+
+```sh
+cd /Users/shomritasingha/Documents/bank-llc-complaint-router
+source .venv/bin/activate
+python -m pip install -e .
+```
+
+The command reuses your existing Sheets desktop authorization and Groq key.
+It needs no Gmail authorization or new Google scopes. Optionally edit `.env`
+locally and add `CLASSIFY_MODEL=YOUR_COMPATIBLE_MODEL`. Leaving it absent or blank
+uses the configured `INTAKE_MODEL` (which defaults to `openai/gpt-oss-120b`).
+No `.env` values are replaced by installation or schema setup.
+
+**The live command sends the saved case's linked email content to Groq and
+writes classification results to your existing workbook. Use fictional demo
+data.** Run:
+
+```sh
+python -m complaint_router classify --save
+```
+
+The command processes all permanent case IDs, including cases outside the newest
+Gmail batch. Missing columns are appended safely to the existing summary tab:
+
+| Column | Saved value |
+| --- | --- |
+| Product | Credit card, Personal loan, Deposit account, or Unknown |
+| Issue Type | A short description of the reported issue |
+| Agent 2 Summary | One or two factual sentences requested from the model |
+| Evidence | A short verbatim quote from a linked email's subject or body |
+| Evidence Message ID | The source Gmail message ID |
+| Classified Message IDs | JSON list of the case's eligible message IDs, in received order |
+
+Existing row data, statuses, permanent IDs, and named custom columns are
+preserved. Partial Agent 2 headers are reused, not duplicated. Unlabeled data or
+incompatible base headers cause an error rather than being overwritten. Original
+messages in `Email Log` are not rewritten. `sheets init` and future intake saves
+continue to work after the extra columns have been added.
+
+The inspectable `AGENT_2_SYSTEM_PROMPT` lives in `complaint_router/classify.py`.
+It instructs the model to preserve details such as checking versus savings,
+incorporate meaningful follow-up information, describe the customer's report,
+and avoid unsupported cause/resolution claims. Python validates the exact JSON
+fields, types, length bounds, and allowed product label. It also verifies the
+cited message belongs to this exact case and the quote occurs verbatim in that
+email's subject or body. This evidence check does not independently prove every
+statement in the model's summary; review summaries against the linked emails.
+
+An unchanged ordered message-ID list with an already valid saved result is
+skipped **before Groq is initialized or called**. New follow-ups change only
+their own case's ID list. Model configuration changes alone do not invalidate a
+case's saved result. `Email Log` is the original-message record: keep its original
+subjects and bodies unchanged. Validation/provider errors preserve prior
+classification fields and their old message-ID list, so an updated case remains
+eligible for retry. The CLI reports classified, unchanged, and error counts and
+returns status 1 if any case fails.
+
+### LangGraph handoff after saved intake
+
+The existing command now hands eligible saved messages to Agent 2:
+
+```sh
+python -m complaint_router intake --save --limit 10
+```
+
+The [LangGraph StateGraph](https://docs.langchain.com/oss/python/langgraph/graph-api)
+in `complaint_router/classify_graph.py` runs this sequence:
+
+```text
+saved_intake -> verify saved ID, decision, and case link
+            -> Agent 2 for NEW_COMPLAINT/FOLLOW_UP with a case
+            -> end for all other events
+```
+
+The graph calls the same `classify_case` function as the standalone CLI. Its
+state contains IDs and decisions, not email bodies or API keys. Preview and
+offline demo modes do not run Agent 2 or write classification fields.
+
+Intake is committed before classification. An Agent 2 failure does not undo or
+reprocess intake; eligible completed messages can retry classification when
+intake skips them on a rerun. For cases outside the selected batch, rerun
+`classify --save`. General inquiries, unrelated messages, clarification messages,
+and unsaved events never trigger Agent 2. A new complaint followed by a receipt
+in the same batch may classify that case once after each newly saved event.
+
+Classification writes reuse Step 3B's private recovery journal, fixed row
+positions, literal string cells, and one-writer-per-workbook lock. If a Sheets
+write times out, keep `config/sheets/state` and rerun on the same Mac. Recovery
+replays the validated write without another model call, then unchanged cases
+are skipped. A provider or validation failure makes no classification write;
+an uncertain write may already have been accepted and is resolved by recovery.
+Do not sort, insert, or delete managed rows while a write is pending.
+
+### Verification
+
+```sh
+python -m unittest discover -s tests -v
+python -m pip check
+```
+
+Credential-free tests cover same-sender card cases, ordered follow-up evidence,
+unchanged reruns with zero model calls, reclassification of only the changed
+case through LangGraph, invalid/cross-case evidence, provider failures, safe
+header extension, and write recovery. All previous inbox, intake, preview,
+demo, and persistence tests are included. These tests mock Groq and Sheets;
+they do not establish live model behavior or perform a live workbook write.
+Team assignment, routing, acknowledgments, and outgoing emails are outside
+this milestone.
 
 ## Team workflow
 

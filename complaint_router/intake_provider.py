@@ -33,16 +33,19 @@ class GroqProvider:
         self.client = Groq()
 
     def decide(self, email, candidates) -> str | None:
+        return self.complete(AGENT_1_SYSTEM_PROMPT, {
+            "email": asdict(email), "candidate_cases": candidates,
+        })
+
+    def complete(self, system_prompt, user_data) -> str | None:
         from groq import APIConnectionError, APIStatusError, AuthenticationError, RateLimitError
 
         try:
             completion = self.client.chat.completions.create(
                 model=self.model,
                 messages=[
-                    {"role": "system", "content": AGENT_1_SYSTEM_PROMPT},
-                    {"role": "user", "content": json.dumps({
-                        "email": asdict(email), "candidate_cases": candidates,
-                    }, ensure_ascii=False)},
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": json.dumps(user_data, ensure_ascii=False)},
                 ],
                 stream=False,
                 reasoning_effort="medium",
