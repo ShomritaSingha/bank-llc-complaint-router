@@ -1,0 +1,47 @@
+# Python environments, build output, and caches
+.venv/
+venv/
+env/
+ENV/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+build/
+dist/
+*.egg-info/
+
+# Local environment variables and API-key configuration
+.env
+.env.*
+*.env
+*.env.*
+.config/
+config/
+config.*
+*.local.*
+local_settings.py
+secrets.*
+*api_key*
+*apikey*
+*.pem
+*.key
+
+# Gmail / Google OAuth credentials and tokens
+*credentials*.json
+client_secret*.json
+*token*.json
+*token*.pickle
+*token*.pkl
+token
+tokens/
+.credentials/
+
+# macOS
+.DS_Store
