@@ -10,9 +10,11 @@ account, check time, total individual inbox messages (read and unread), and the
 10 most recent messages with received times and subjects. Messages from the same
 sender or conversation remain separate. No subject or sender search is required.
 
-Classification, LLM keys, case IDs, Sheets, replies, agents, workers, and a
-frontend remain for later steps. Keep all demos fictional and real complaint
-data out of this public repository.
+Step 3A adds Agent 1's intake preview, using Groq or an explicitly offline mock
+demo. It creates temporary cases in memory and links identifiable follow-ups.
+Permanent storage, customer acknowledgments, Agent 2 classification, Agent 3
+routing, workers, and a frontend remain for later steps. Keep all demos fictional
+and real complaint data out of this public repository.
 
 ## macOS setup
 
@@ -164,6 +166,136 @@ requires your downloaded desktop client and local browser sign-in. After signing
 in, confirm the account address and that both demo emails appear as separate rows
 (provided they are among the 10 most recent inbox messages). No local secrets or
 live inbox snapshots should be committed as evidence.
+
+## Step 3A: Agent 1 intake preview
+
+Use the existing checkout and working Gmail setup above. Step 3A is on
+`feature/step-3a-intake-preview`, based on the working Step 2 commit. From Terminal:
+
+```sh
+cd /Users/shomritasingha/Documents/bank-llc-complaint-router
+git switch feature/step-3a-intake-preview
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
+python -m complaint_router intake --demo
+```
+
+The offline demo is clearly labeled **MOCK**. It uses six fictional messages,
+scripted provider answers, and the same orchestration, validation, and case
+linking as the live preview. It never loads `.env`, initializes Groq, or connects
+to Gmail. Its expected results are:
+
+| Message | Decision | Temporary reference |
+| --- | --- | --- |
+| A: Monday card payment has not posted | NEW_COMPLAINT | PREVIEW-001 |
+| B: Loan installment deducted twice | NEW_COMPLAINT | PREVIEW-002 |
+| C: Receipt for Monday's card payment | FOLLOW_UP | PREVIEW-001 |
+| D: Finish setting up your Mac | UNRELATED | no case |
+| E: Customer service opening hours | GENERAL_INQUIRY | no case |
+| F: Any update? (new thread) | NEEDS_CLARIFICATION | no case |
+
+Totals: **6 examined, 2 distinct new cases, 1 follow-up, 1 unrelated, 1 general
+inquiry, 1 needing clarification, 0 processing errors**. These scripted results
+demonstrate the workflow; they do not establish how a real Groq model will decide.
+
+### Configure Groq locally
+
+The dependencies include the official `groq` SDK and `python-dotenv`. Verify the
+local secret paths are ignored and untracked before adding a key:
+
+```sh
+git check-ignore -v .env config/gmail/credentials.json config/gmail/token.json
+git ls-files -- .env config/gmail/credentials.json config/gmail/token.json
+```
+
+The first command must show ignore rules for all three paths; the second must
+print nothing. Only the empty template `.env.example` is committed.
+
+Create `.env` only if it does not already exist. This command preserves an
+existing file and uses a no-clobber write with private permissions for a new one:
+
+```sh
+if [ ! -e .env ]; then
+  (umask 077; set -C; cat .env.example > .env)
+fi
+nano .env
+```
+
+In the local editor, set `GROQ_API_KEY` to your Groq key and keep
+`INTAKE_MODEL=openai/gpt-oss-120b` unless you intentionally select another
+compatible model. In nano, save with **Ctrl+O**, **Enter**, and exit with **Ctrl+X**.
+Never paste the key into chat, a shell command, or a Git commit. The live command
+loads the repository's `.env` before creating `Groq()`; existing shell environment
+variables take precedence. Your Gmail credentials and token stay at their Step 2
+paths, and the existing read-only authorization is reused.
+
+### Run the live preview
+
+**This command sends the selected email subjects and bodies, sender addresses,
+Gmail IDs/thread IDs, and candidate-case context for that sender to Groq. Use the
+dedicated demo inbox with fictional messages for this walkthrough.** Candidate
+cases contain only earlier messages processed in this run for the same sender.
+
+```sh
+source .venv/bin/activate
+python -m complaint_router intake --preview --limit 10
+```
+
+The default limit is 10; `--limit` must be a positive integer. The command selects
+the newest N inbox messages, including read messages, then processes that batch
+from oldest to newest. It fetches plain text when available and converts HTML-only
+messages to text; it skips attachment content and never requests attachment
+downloads. Gmail's `full` format is used for the selected messages' MIME payloads;
+unselected messages are inspected only through Step 2's metadata listing.
+
+The terminal labels **Groq (LIVE)** and the configured model, shows the connected
+account, then prints each subject, decision, temporary case reference when
+applicable, and a concise reason. Full bodies and raw prompts are not routine
+logs. The inspectable system prompt is `AGENT_1_SYSTEM_PROMPT` in
+`complaint_router/intake.py`; the email and candidate cases are supplied separately
+as JSON in a user message.
+
+Each successfully processed message uses one model call with `stream=False`,
+`reasoning_effort="medium"`, and `max_completion_tokens=2048`. JSON mode is enabled;
+Python additionally validates the exact fields, decision, reason, and case
+reference before updating memory. Groq SDK transport retries may occur for
+transient failures. The adapter reads the final answer from
+`completion.choices[0].message.content`, not the model's reasoning field.
+See the official [Groq SDK](https://github.com/groq/groq-python),
+[reasoning parameters](https://console.groq.com/docs/reasoning), and
+[JSON output documentation](https://console.groq.com/docs/structured-outputs).
+
+One sender can have several cases, even within the same thread or product. A
+thread is a clue, not an automatic merge rule. FOLLOW_UP can reference only a
+candidate belonging to this sender. GENERAL_INQUIRY, UNRELATED, and
+NEEDS_CLARIFICATION create no case. The final summary separates these business
+decisions from PROCESSING_ERROR. Empty/malformed responses, invalid references,
+authentication failures, rate limits, and provider/network failures are reported
+without changing case state for that email. Processing continues for later
+emails; the command exits 1 if any email failed. A Gmail selection/read failure
+aborts the preview with an error, not a successful empty result. No live run
+silently falls back to the mock provider.
+
+Preview state lasts **one run only**: IDs start again at `PREVIEW-001` after
+restart. Earlier complaints outside the selected batch are absent from candidate
+context, so a follow-up may need clarification. No permanent tracker is written.
+Neither command sends mail or changes Gmail messages, labels, or read status.
+
+### Test and verification status
+
+```sh
+python -m unittest discover -s tests -v
+python -m pip check
+```
+
+The credential-free suite includes the existing Step 2 tests and new tests for
+the acceptance scenario, two incidents in one old thread, invalid/cross-sender
+case references, provider errors, MIME bodies, newest-N ordering, and Groq SDK
+request parameters. Tests use fictional content and mocks; they make no real
+Groq calls. The offline acceptance scenario was verified. Real Groq decisions
+still require your local key and a live preview run; no live model behavior is
+claimed by these tests.
 
 ## Team workflow
 

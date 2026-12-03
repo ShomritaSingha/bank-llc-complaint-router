@@ -4,15 +4,35 @@ import argparse
 import sys
 
 
+def positive_limit(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("limit must be a positive integer") from None
+    if number < 1:
+        raise argparse.ArgumentTypeError("limit must be a positive integer")
+    return number
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command")
     inbox = commands.add_parser("check-inbox", help="Read the demo Gmail inbox")
     inbox.add_argument("--watch", action="store_true", help="Poll every 15 seconds")
+    intake = commands.add_parser("intake", help="Preview Agent 1 intake decisions")
+    mode = intake.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--preview", action="store_true", help="Send demo Gmail content to Groq")
+    mode.add_argument("--demo", action="store_true", help="Run six offline MOCK fixtures")
+    intake.add_argument("--limit", type=positive_limit, default=10,
+                        help="Newest inbox messages for live preview (default: 10)")
     args = parser.parse_args()
     if args.command is None:
         print("Bank LLC complaint router is ready.")
         return 0
+    if args.command == "intake":
+        from complaint_router.intake_command import run_intake
+
+        return run_intake(demo=args.demo, limit=args.limit)
 
     from complaint_router.gmail_auth import connect
     from complaint_router.inbox import run_checks, timestamp
