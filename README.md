@@ -879,13 +879,14 @@ remain local and uncommitted.
 
 1. **ResolveAI overview:** the forest-green header and sage background lead into
    four clickable cards in a 2×2 desktop grid: Total complaints, Credit Card,
-   Loan, and Banking. Counts use distinct permanent case IDs across the entire
-   workbook and remain independent of filters. Cards stack on narrow screens.
+   Loan, and Banking. Counts use distinct permanent case IDs within the selected
+   Eastern original-receipt dates and case status; they remain independent of
+   category/search selections. Cards stack on narrow screens.
    Clicking a card synchronizes the category dropdown; Total clears the category.
 2. **Classified complaints:** use the full-width search above the category
    dropdown to search by case ID or any linked email subject, including a receipt.
-   The three-column table shows one row per case: actual Case ID, original
-   complaint email subject, and a colored classification badge. The count below
+   The table shows one row per case: actual Case ID, original complaint email
+   subject, a colored classification badge, and current routing status. The count below
    shows filtered X of total Y complaints. Search and category persist across
    automatic and manual refreshes. Unclassified/Unknown products appear in All.
 3. **Case detail:** choose a case below the table. Show the full case ID, Agent 2 summary,
@@ -903,6 +904,36 @@ The collapsed **Team routing overview** retains the emails/follow-ups/confirmed
 assignment metrics, all three team counts (including zero), and the team/status
 queue filters without crowding the main screen. Refresh and filtering remain
 read-only; styling uses escaped saved text, not generated content or model calls.
+
+**Date and case-status filters:** select a day/range using the original complaint
+date picker, or clear it for all dates. Receipt timestamps are converted to
+`America/New_York` before inclusive calendar-date comparison, including daylight
+saving time. Follow-up dates never move a case into a new date bucket. Saved
+`Status` values Closed/Resolved map to Resolved; other workflow values map to
+Open. This is separate from delivery status and is not inferred from summaries.
+The selected dates and case status apply to cards, table, status strip, and chart
+and are preserved across manual/15-second refreshes. The chart/feed also respect
+the category and search selections. The collapsed routing queue also respects
+the date/case-status scope; its aggregate workbook metrics remain labeled
+workbook-level diagnostics.
+
+The compact strip separates **Case status** (Open, Resolved) from **Routing**
+(Awaiting routing, Routed, Needs review), counting unique permanent IDs. Awaiting
+routing includes unclassified cases, unsent classifications, and pending updates;
+Needs review includes uncertain delivery. A new follow-up is still one existing
+case. The table displays **Update pending** when a previously delivered case has
+a newer linked version awaiting classification or delivery. Earlier confirmation
+stays in the case history; it never makes the new version appear Routed.
+
+Below the table, **Time to route** shows minutes from the original complaint's
+receipt to its first confirmed assignment, with exact case IDs and team names
+in chart tooltips. Follow-up update emails do not restart this timer. Cases
+without valid receipt/confirmation times or with negative timing are omitted.
+**Recent activity** lists the five newest saved complaint/follow-up receipt and
+confirmed-assignment events, newest first, using Eastern timestamp labels. It
+does not invent classification/resolution timestamps that Sheets does not store.
+Click an event to open its case without changing the active filters. The panels
+sit beside each other on desktop and stack on narrow screens.
 
 Full email bodies, sender addresses, and assignment recipient columns are not
 included in the dashboard projection. Visible summaries, subjects, evidence,

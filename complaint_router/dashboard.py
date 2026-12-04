@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 import json
 import re
 
@@ -16,6 +17,80 @@ UNCERTAIN = "Delivery uncertain"
 STATUSES = (AWAITING, PENDING, ROUTED, REVIEW, UNCERTAIN)
 ELIGIBLE = ("NEW_COMPLAINT", "FOLLOW_UP")
 CATEGORIES = {"Credit card": "Credit Card", "Personal loan": "Loan", "Deposit account": "Banking"}
+EASTERN = ZoneInfo("America/New_York")
+
+
+def original_received(case):
+    originals = [parsed_time(row.get("Received Time")) for row in case.get("emails", [])
+                 if row.get("Intake Decision") == "NEW_COMPLAINT"]
+    valid = [value for value in originals if value is not None]
+    return min(valid) if valid else None
+
+
+def filter_case_scope(cases, start=None, end=None, case_status="All"):
+    result = []
+    for case in cases:
+        received = original_received(case)
+        day = received.astimezone(EASTERN).date() if received else None
+        if (start is not None or end is not None) and (day is None or
+                (start is not None and day < start) or (end is not None and day > end)):
+            continue
+        if case_status != "All" and case.get("Case status", "Open") != case_status:
+            continue
+        result.append(case)
+    return result
+
+
+def routing_label(case):
+    if case["Status"] in (AWAITING, PENDING):
+        latest_ids = {row["Gmail Message ID"] for row in case.get("emails", []) if row.get("Intake Decision") in ELIGIBLE}
+        if any((id_set(row.get("Classified Message IDs")) or set()) < latest_ids for row in case.get("confirmed", [])):
+            return "Update pending"
+        return "Awaiting routing"
+    return case["Status"]
+
+
+def status_counts(cases):
+    groups = {"Case status": {"Open": set(), "Resolved": set()},
+              "Routing": {"Awaiting routing": set(), "Routed": set(), "Needs review": set()}}
+    for case in cases:
+        groups["Case status"][case.get("Case status", "Open")].add(case["Case ID"])
+        label = routing_label(case)
+        bucket = "Routed" if label == ROUTED else "Needs review" if label in (REVIEW, UNCERTAIN) else "Awaiting routing"
+        groups["Routing"][bucket].add(case["Case ID"])
+    return {group: {label: len(ids) for label, ids in counts.items()} for group, counts in groups.items()}
+
+
+def time_to_route(cases):
+    rows = []
+    for case in cases:
+        received = original_received(case)
+        sent = [parsed_time(row.get("Sent Time")) for row in case.get("confirmed", [])]
+        if received and sent and all(value is not None for value in sent) and min(sent) >= received:
+            first = min(sent)
+            rows.append({"Case ID": case["Case ID"], "Minutes to route": (first - received).total_seconds() / 60,
+                         "Team": next(row["Team"] for row in case["confirmed"] if parsed_time(row.get("Sent Time")) == first)})
+    return rows
+
+
+def recent_activity(cases, limit=5):
+    events = {}
+    for case in cases:
+        for row in case.get("emails", []):
+            if row.get("Intake Decision") not in ELIGIBLE:
+                continue
+            timestamp = parsed_time(row.get("Received Time"))
+            if timestamp:
+                key = "email:" + row["Gmail Message ID"]
+                events[key] = {"key": key, "time": timestamp.isoformat(), "Case ID": case["Case ID"], "Team": case["Team"],
+                               "Event": "Follow-up received" if row["Intake Decision"] == "FOLLOW_UP" else "Complaint received"}
+        for row in case.get("confirmed", []):
+            timestamp = parsed_time(row.get("Sent Time"))
+            if timestamp:
+                key = "sent:" + row["Gmail Sent-Message ID"]
+                events[key] = {"key": key, "time": timestamp.isoformat(), "Case ID": case["Case ID"],
+                               "Team": row["Team"], "Event": "Assignment confirmed"}
+    return sorted(events.values(), key=lambda event: (parsed_time(event["time"]), event["key"]), reverse=True)[:limit]
 
 
 def complaint_category(case):
@@ -134,7 +209,8 @@ def project_case(case, logs, history):
             status, reason = REVIEW, "A Routed record is missing confirmation or conflicts with the current classification."
         elif current:
             reason = current[-1].get("Reason") or reason
-    return {"Case ID": case_id, "Product": product or "Not classified", "Issue": case.get("Issue Type", ""),
+    return {"Case ID": case_id, "Case status": "Resolved" if normalized(case.get("Status", "")) in ("closed", "resolved") else "Open",
+            "Product": product or "Not classified", "Issue": case.get("Issue Type", ""),
             "Summary": case.get("Agent 2 Summary", ""), "Team": team,
             "Latest activity": latest_time([case.get("Last Activity"), case.get("Opened Time")]
                                              + [row.get("Received Time") for row in emails] + [row.get("Sent Time") for row in assignments]),
@@ -179,7 +255,7 @@ def read_dashboard(service, workbook):
     specs = {
         "Email Log": ("Gmail Message ID", "Thread ID", "Received Time", "Subject", "Intake Decision", "Linked Case ID"),
         "Complaint Summary": ("Case ID", "Product", "Issue Type", "Agent 2 Summary", "Classified Message IDs",
-                              "Evidence", "Evidence Message ID", "Last Activity", "Opened Time", "Team", "Dept", "Department", "Assigned Team"),
+                              "Evidence", "Evidence Message ID", "Last Activity", "Opened Time", "Team", "Dept", "Department", "Assigned Team", "Status"),
         "Assignments": ("Case ID", "Classified Message IDs", "Team", "Delivery Status", "Gmail Sent-Message ID",
                         "Sent Time", "Reason", "Notification ID", "Is Update", "Product", "Issue Type", "Agent 2 Summary"),
     }

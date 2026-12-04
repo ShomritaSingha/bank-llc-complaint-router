@@ -1,6 +1,7 @@
 """Read-only dashboard counts, saved-evidence status, and UI refresh tests."""
 
 from copy import deepcopy
+from datetime import date
 from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
@@ -9,6 +10,7 @@ from complaint_router.dashboard import (
     AWAITING, PENDING, REVIEW, ROUTED, UNCERTAIN, DashboardReadError,
     build_dashboard, filter_cases, load_dashboard, read_dashboard, redact_addresses,
     category_counts, complaint_category, complaint_subject, filter_complaints,
+    filter_case_scope, recent_activity, routing_label, status_counts, time_to_route,
 )
 from test_sheets import FakeSheets
 
@@ -260,3 +262,81 @@ class ReadOnlyTests(unittest.TestCase):
         self.assertIn('Classification: Banking · Receiving team: Banking Services', details)
         self.assertIn('Routing status: Pending routing', details)
         self.assertEqual(api.writes, [])
+
+    def test_date_and_case_status_filters_persist_and_event_opens_case(self):
+        from streamlit.testing.v1 import AppTest
+
+        api = fake_workbook()
+        rows = api.tabs['Complaint Summary']['rows']
+        rows[0].append('Status')
+        rows[1].append('Resolved')
+        with patch('complaint_router.dashboard.load_dashboard', side_effect=lambda: read_dashboard(api, 'fictional-workbook')), \
+             patch('groq.Groq', side_effect=AssertionError('no Groq')), \
+             patch('complaint_router.gmail_sender.connect', side_effect=AssertionError('no send')):
+            app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / 'app.py')).run(timeout=20)
+            app.selectbox(key='case_status_filter').select('Open').run()
+            self.assertEqual(app.button(key='choose_total').label, 'Total complaints: 0')
+            app.selectbox(key='case_status_filter').select('Resolved').run()
+            app.date_input(key='complaint_dates').set_value((date(2026, 12, 1), date(2026, 12, 1))).run()
+            self.assertEqual(app.button(key='choose_total').label, 'Total complaints: 1')
+            app.button(key='refresh').click().run()
+            self.assertEqual(app.selectbox(key='case_status_filter').value, 'Resolved')
+            self.assertEqual(app.date_input(key='complaint_dates').value, (date(2026, 12, 1), date(2026, 12, 1)))
+            app.button(key='activity_sent:fictional-sent-1').click().run()
+            self.assertEqual(app.selectbox(key='selected_case').value, 'CASE-1')
+            self.assertFalse(app.exception)
+        self.assertEqual(api.writes, [])
+
+
+class DashboardAnalyticsTests(unittest.TestCase):
+    def test_original_date_eastern_not_followup_date_and_dst(self):
+        logs = [email(received='2026-07-05T03:30:00Z'), email('receipt', decision='FOLLOW_UP', received='2026-07-07T12:00:00Z')]
+        data = build_dashboard(logs, [case()], [])
+        self.assertEqual(len(filter_case_scope(data.cases, date(2026, 7, 4), date(2026, 7, 4))), 1)
+        self.assertEqual(filter_case_scope(data.cases, date(2026, 7, 5), date(2026, 7, 7)), [])
+        winter = build_dashboard([email(received='2026-12-02T04:30:00Z')], [case()], [])
+        self.assertEqual(len(filter_case_scope(winter.cases, date(2026, 12, 1), date(2026, 12, 1))), 1)
+
+    def test_case_status_and_distinct_strip_counts(self):
+        logs = [email(), email('receipt', decision='FOLLOW_UP', received='2026-12-02T12:00:00Z'), email('other', 'CASE-2')]
+        summaries = [case(), {**case('CASE-2', '["other"]'), 'Status': 'CLOSED'}]
+        data = build_dashboard(logs, summaries, [assignment()])
+        self.assertEqual(len(filter_case_scope(data.cases, case_status='Open')), 1)
+        self.assertEqual(len(filter_case_scope(data.cases, case_status='Resolved')), 1)
+        counts = status_counts(data.cases + [data.cases[0]])
+        self.assertEqual(counts['Case status'], {'Open': 1, 'Resolved': 1})
+        self.assertEqual(counts['Routing'], {'Awaiting routing': 2, 'Routed': 0, 'Needs review': 0})
+
+    def test_followup_update_pending_before_and_after_classification(self):
+        logs = [email(), email('receipt', decision='FOLLOW_UP', received='2026-12-02T12:00:00Z')]
+        summary = case()
+        data = build_dashboard(logs, [summary], [assignment()])
+        self.assertEqual(routing_label(data.cases[0]), 'Update pending')
+        summary['Classified Message IDs'] = '["original", "receipt"]'
+        data = build_dashboard(logs, [summary], [assignment()])
+        self.assertEqual(routing_label(data.cases[0]), 'Update pending')
+        history = [assignment(), assignment('["original", "receipt"]', sent_id='update', **{'Sent Time': '2026-12-02T12:05:00Z'})]
+        data = build_dashboard(logs, [summary], history)
+        self.assertEqual(routing_label(data.cases[0]), 'Routed')
+        self.assertEqual(len(data.cases[0]['assignments']), 2)
+
+    def test_chart_uses_first_confirmation_not_update_and_respects_scope(self):
+        logs = [email(), email('receipt', decision='FOLLOW_UP', received='2026-12-02T12:00:00Z')]
+        history = [assignment(), assignment('["original", "receipt"]', sent_id='update', **{'Sent Time': '2026-12-02T12:05:00Z'})]
+        data = build_dashboard(logs, [case(ids='["original", "receipt"]')], history)
+        rows = time_to_route(data.cases)
+        self.assertEqual(rows[0]['Minutes to route'], 1)
+        self.assertEqual(time_to_route(filter_case_scope(data.cases, date(2026, 12, 2), date(2026, 12, 2))), [])
+        self.assertEqual(time_to_route(build_dashboard([email()], [case()], [assignment(sent_id='')]).cases), [])
+        bad = assignment(**{'Sent Time': '2026-12-01T09:00:00Z'})
+        self.assertEqual(time_to_route(build_dashboard([email()], [case()], [bad]).cases), [])
+
+    def test_feed_five_latest_saved_events_with_exact_case_and_team(self):
+        logs = [email(str(i), decision='NEW_COMPLAINT' if i == 0 else 'FOLLOW_UP',
+                      received=f'2026-12-01T10:0{i}:00Z') for i in range(7)]
+        data = build_dashboard(logs, [case(ids='["0", "1", "2", "3", "4", "5", "6"]')], [])
+        events = recent_activity(data.cases)
+        self.assertEqual(len(events), 5)
+        self.assertEqual(events[0]['key'], 'email:6')
+        self.assertEqual(events[-1]['key'], 'email:2')
+        self.assertTrue(all(event['Case ID'] == 'CASE-1' and event['Team'] == 'Card Services' for event in events))

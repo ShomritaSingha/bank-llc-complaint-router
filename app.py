@@ -8,6 +8,7 @@ import streamlit as st
 from complaint_router.dashboard import (
     DashboardReadError, STATUSES, category_counts, complaint_category, complaint_subject,
     filter_cases, filter_complaints, load_dashboard, redact_addresses,
+    EASTERN, filter_case_scope, parsed_time, recent_activity, routing_label, status_counts, time_to_route,
 )
 from complaint_router.routing_policy import TEAMS
 
@@ -55,6 +56,14 @@ h1 { font-size: 2rem !important; margin-bottom: 0 !important; }
 .badge.credit { background:#e7efdf; color:#476138; } .badge.loan { background:#f7eedc; color:#8c682e; }
 .badge.banking { background:#e1edf0; color:#3c6875; } .badge.other { background:#ecefea; color:#667265; }
 .table-count { color:#778679; font-size:12px; padding-top:13px; }
+.status-strip { display:flex; flex-wrap:wrap; gap:18px; margin:22px 0 4px; color:#42614c; font-size:12px; }
+.status-group { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+.status-group strong { margin-right:4px; }
+.status-count { background:#e0eadd; border:1px solid #d0dfcd; border-radius:18px; padding:5px 10px; }
+.badge.routed { background:#dcebdd; color:#2d693d; } .badge.pending { background:#fbefda; color:#8b662b; }
+.complaint-table th:first-child { width:30%; } .complaint-table th:last-child { width:21%; }
+.st-key-activity_feed button { text-align:left; justify-content:flex-start; height:auto; min-height:62px; }
+.complaint-table td:last-child .badge { white-space:normal; }
 @media(max-width:640px) {
   [data-testid="stMainBlockContainer"] { padding-left:16px; padding-right:16px; }
   [data-testid="stHorizontalBlock"] { flex-wrap:wrap; }
@@ -90,6 +99,41 @@ def request_refresh():
     st.session_state.dashboard_force_read = True
 
 
+def select_event(case_id):
+    st.session_state.selected_case = case_id
+
+
+def render_activity_and_chart(cases):
+    import altair as alt
+
+    chart, activity = st.columns([1, 1], gap="large")
+    with chart:
+        st.subheader("Time to route")
+        values = time_to_route(cases)
+        if values:
+            plot = alt.Chart(alt.Data(values=values)).mark_bar(color="#507957", cornerRadiusEnd=3).encode(
+                x=alt.X("Minutes to route:Q", title="Minutes to first confirmed assignment"),
+                y=alt.Y("Case ID:N", title=None, sort="-x", axis=alt.Axis(labelLimit=110)),
+                tooltip=["Case ID:N", "Team:N", alt.Tooltip("Minutes to route:Q", format=".2f")],
+            ).properties(height=max(180, min(360, len(values) * 30)))
+            st.altair_chart(plot)
+        else:
+            st.info("No valid first-assignment timing in this selection.")
+        st.caption("Original complaint receipt → first confirmed send. Updates do not restart the clock; missing or invalid timing is omitted.")
+    with activity:
+        with st.container(key="activity_feed"):
+            st.subheader("Recent activity")
+            events = recent_activity(cases)
+            for event in events:
+                when = parsed_time(event["time"]).astimezone(EASTERN).strftime("%b %d, %Y · %I:%M %p %Z")
+                label = f"{when} · {event['Event']}\n{event['Case ID']} · {event['Team']}"
+                st.button(label, key="activity_" + event["key"], on_click=select_event,
+                          args=(event["Case ID"],), width="stretch")
+            if not events:
+                st.info("No recorded activity in this selection.")
+            st.caption("Five latest saved receipt/send events. Select an event to open its case.")
+
+
 def render_card(category, label, count, icon):
     selected = st.session_state.get("complaint_category", "All") == category
     key = {"All": "total", "Credit Card": "credit", "Loan": "loan", "Banking": "banking"}[category]
@@ -106,8 +150,9 @@ def render_table(cases, total):
         category = complaint_category(case)
         badge = {"Credit Card": "credit", "Loan": "loan", "Banking": "banking"}.get(category, "other")
         rows.append(f'<tr><td class="case-reference">{text(case["Case ID"])}</td><td>{text(complaint_subject(case))}</td>'
-                    f'<td><span class="badge {badge}">{text(category)}</span></td></tr>')
-    st.markdown('<table class="complaint-table"><thead><tr><th>Case ID</th><th>Email subject</th><th>Classification</th></tr></thead>'
+                    f'<td><span class="badge {badge}">{text(category)}</span></td>'
+                    f'<td><span class="badge {"routed" if routing_label(case) == "Routed" else "pending"}" title="{text(case["Reason"])}">{text(routing_label(case))}</span></td></tr>')
+    st.markdown('<table class="complaint-table"><thead><tr><th>Case ID</th><th>Email subject</th><th>Classification</th><th>Routing status</th></tr></thead>'
                 '<tbody>' + ''.join(rows) + '</tbody></table>'
                 f'<div class="table-count">Showing {len(cases)} of {total} complaints</div>', unsafe_allow_html=True)
 
@@ -139,7 +184,13 @@ def dashboard():
         return
     if "complaint_category" not in st.session_state:
         st.session_state.complaint_category = "All"
-    counts = category_counts(data.cases)
+    dates_column, case_status_column = st.columns([2, 1])
+    dates = dates_column.date_input("Original complaint date · Eastern", value=(), format="MM/DD/YYYY", key="complaint_dates")
+    case_status = case_status_column.selectbox("Case status", ["All", "Open", "Resolved"], key="case_status_filter")
+    start = dates[0] if dates else None
+    end = dates[-1] if dates else None
+    scoped = filter_case_scope(data.cases, start, end, case_status)
+    counts = category_counts(scoped)
     for pair in (("All", "Total complaints", "◈", "Credit Card", "Credit Card", "▣"),
                  ("Loan", "Loan", "◷", "Banking", "Banking", "▥")):
         left, right = st.columns(2, gap="medium")
@@ -147,6 +198,11 @@ def dashboard():
             render_card(pair[0], pair[1], counts[pair[0]], pair[2])
         with right:
             render_card(pair[3], pair[4], counts[pair[3]], pair[5])
+    groups = status_counts(scoped)
+    st.markdown('<div class="status-strip">' + ''.join(
+        f'<div class="status-group"><strong>{group}</strong>' + ''.join(
+            f'<span class="status-count">{label} <b>{count}</b></span>' for label, count in values.items()) + '</div>'
+        for group, values in groups.items()) + '</div>', unsafe_allow_html=True)
     with st.container(key="complaints_panel"):
         heading, refresh = st.columns([6, 1])
         with heading:
@@ -155,8 +211,9 @@ def dashboard():
             st.button("Refresh", key="refresh", on_click=request_refresh, help="Read saved Sheets data only")
         search = st.text_input("Search complaints", placeholder="Search by case ID or email subject…", key="complaint_search")
         category = st.selectbox("Category", ["All", "Credit Card", "Loan", "Banking"], key="complaint_category")
-        cases = filter_complaints(data.cases, category, search)
+        cases = filter_complaints(scoped, category, search)
         render_table(cases, counts["All"])
+        render_activity_and_chart(cases)
         options = [case["Case ID"] for case in cases]
         if st.session_state.get("selected_case") not in options:
             st.session_state.selected_case = None
@@ -167,6 +224,9 @@ def dashboard():
             st.subheader("Case detail")
             st.text(case["Case ID"])
             st.text(f"Classification: {complaint_category(case)} · Receiving team: {case['Team']}")
+            st.text(f"Case status: {case['Case status']}")
+            if routing_label(case) == "Update pending":
+                st.info("Update pending: a newer follow-up is waiting. Earlier confirmed delivery remains in history.")
             st.text(f"Routing status: {case['Status']} · {redact_addresses(case['Reason'])}")
             confirmed = case["confirmed"][-1] if case["confirmed"] else None
             st.caption("Latest confirmed send time: " + (confirmed.get("Sent Time") or "Not recorded") if confirmed else "No confirmed team delivery yet.")
@@ -185,13 +245,14 @@ def dashboard():
             else:
                 st.info("No saved assignment attempts for this case.")
     with st.expander("Team routing overview"):
+        st.caption("Workbook totals below; the case queue respects the date and case-status filters.")
         for column, (label, value) in zip(st.columns(4), data.metrics.items()):
             column.metric(label, value)
         for column, (team, count) in zip(st.columns(3), data.team_counts.items()):
             column.metric(team, count)
         team = st.selectbox("Team", ["All teams", *TEAMS.values(), "Unassigned"], key="routing_team")
         status = st.selectbox("Routing status", ["All statuses", *STATUSES], key="routing_status")
-        queue = filter_cases(data.cases, team, status)
+        queue = filter_cases(scoped, team, status)
         st.dataframe(safe_rows(queue, ["Case ID", "Product", "Issue", "Summary", "Team", "Latest activity", "Status", "Reason"]), hide_index=True, width="stretch")
         st.caption("Confirmed assignment counts use unique case IDs, not update-email counts.")
     st.caption(f"Last successful data refresh: {data.refreshed_at} · Read-only Google Sheets view")
