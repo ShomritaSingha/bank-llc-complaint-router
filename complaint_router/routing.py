@@ -1,0 +1,251 @@
+"""Explicit CLI-only team routing and durable delivery; never calls an LLM."""
+
+from collections import Counter
+import json
+import sys
+
+from complaint_router.gmail_sender import GmailSender, outbound_id
+from complaint_router.intake import ProcessingError, display_text
+from complaint_router.routing_policy import resolve, message_ids
+from complaint_router.sheets_store import CASES, SheetsStore, cells, workbook_lock
+
+DIRECTORY = "Team Directory"
+ASSIGNMENTS = "Assignments"
+ASSIGNMENT_HEADERS = ["Notification ID", "Case ID", "Classified Message IDs", "Team", "Recipient",
+    "Delivery Status", "Gmail Sent-Message ID", "Sent Time", "Reason", "Subject", "Product",
+    "Issue Type", "Agent 2 Summary", "Is Update", "Outbound Message-ID"]
+
+
+class RoutingStore:
+    def __init__(self, store):
+        self.store = store
+
+    def table(self, title):
+        properties = self.store.metadata()
+        if title not in properties:
+            return properties, []
+        rows = self.store.rows(title, properties[title])
+        if not rows:
+            return properties, []
+        headers = rows[0]
+        if not all(isinstance(name, str) and name for name in headers) or len(headers) != len(set(headers)):
+            raise ProcessingError(f"{title} has blank or duplicate headers; no changes made.")
+        if any(any(row[len(headers):]) for row in rows):
+            raise ProcessingError(f"{title} has unlabelled data; no changes made.")
+        return properties, [list(row) + [""] * (len(headers) - len(row)) for row in rows]
+
+    def records(self, title):
+        _, rows = self.table(title)
+        if not rows:
+            return []
+        return [dict(zip(rows[0], row)) for row in rows[1:] if any(row)]
+
+    def assignments(self):
+        records = self.records(ASSIGNMENTS)
+        ids = [row.get("Notification ID") for row in records if row.get("Notification ID")]
+        if len(ids) != len(set(ids)):
+            raise ProcessingError("Assignments has duplicate notification IDs; review it before sending.")
+        return records
+
+    def plans(self):
+        cases = self.records(CASES)
+        if not cases and CASES not in self.store.metadata():
+            raise ProcessingError("Complaint Summary is missing; run intake/classification first.")
+        ids = [row.get("Case ID") for row in cases]
+        if len(ids) != len(set(ids)):
+            raise ProcessingError("Complaint Summary has duplicate case IDs; review it before routing.")
+        directory = self.records(DIRECTORY)
+        history = self.assignments()
+        result = []
+        for case in cases:
+            plan = resolve(case, directory, self.store.id)
+            related = [row for row in history if row.get("Case ID") == plan.case_id]
+            if plan.status == "Ready":
+                current = next((row for row in related if row.get("Notification ID") == plan.notification_id), None)
+                if current:
+                    if not matches(plan, current):
+                        plan.status, plan.reason = "Needs review", "Recorded assignment differs from current case/directory; no automatic reassignment."
+                    elif current.get("Delivery Status") == "Routed":
+                        if current.get("Gmail Sent-Message ID") and current.get("Sent Time"):
+                            plan.status, plan.reason = "Routed", "Unchanged assignment already sent."
+                        else:
+                            plan.status, plan.reason = "Needs review", "Routed record is missing Gmail delivery confirmation."
+                    elif current.get("Delivery Status") not in ("Intended",):
+                        plan.status, plan.reason = "Needs review", "Previous send requires Sent reconciliation; no automatic resend."
+                elif related:
+                    try:
+                        if any(row.get("Delivery Status") != "Routed" or not row.get("Notification ID") for row in related):
+                            raise ValueError
+                        previous = [set(message_ids(row["Classified Message IDs"])) for row in related]
+                        if not all(old < set(plan.ids) for old in previous):
+                            raise ValueError
+                    except (ValueError, KeyError, TypeError):
+                        plan.status, plan.reason = "Needs review", "Previous notifications are unresolved or the classified message set is not a follow-up extension."
+            result.append(plan)
+        return result
+
+    def init_assignments(self):
+        properties, rows = self.table(ASSIGNMENTS)
+        requests = []
+        if ASSIGNMENTS not in properties:
+            sheet_id = max((prop["sheetId"] for prop in properties.values()), default=0) + 1
+            requests.append({"addSheet": {"properties": {"sheetId": sheet_id, "title": ASSIGNMENTS,
+                "gridProperties": {"rowCount": 1000, "columnCount": len(ASSIGNMENT_HEADERS), "frozenRowCount": 1}}}})
+            requests.append(cells(sheet_id, 0, ASSIGNMENT_HEADERS))
+        else:
+            headers = rows[0] if rows else []
+            extended = headers + [name for name in ASSIGNMENT_HEADERS if name not in headers]
+            if extended != headers:
+                prop = properties[ASSIGNMENTS]
+                if prop["gridProperties"]["columnCount"] < len(extended):
+                    requests.append({"updateSheetProperties": {"properties": {"sheetId": prop["sheetId"],
+                        "gridProperties": {"columnCount": len(extended)}}, "fields": "gridProperties.columnCount"}})
+                requests.append(cells(prop["sheetId"], 0, extended))
+        if requests:
+            self.store.batch(requests)
+
+    def write(self, record):
+        properties, rows = self.table(ASSIGNMENTS)
+        headers = rows[0]
+        key = headers.index("Notification ID")
+        index = next((i for i, row in enumerate(rows[1:], 1) if row[key] == record["Notification ID"]), len(rows))
+        row = list(rows[index]) if index < len(rows) else [""] * len(headers)
+        for name in ASSIGNMENT_HEADERS:
+            row[headers.index(name)] = record.get(name, "")
+        self.store.commit_edits([(ASSIGNMENTS, index, row)], properties, {ASSIGNMENTS: rows})
+
+
+def matches(plan, record):
+    subject = f"[{plan.case_id}] {plan.team} — {plan.issue}"
+    if record.get("Is Update") == "yes":
+        subject = "[Update] " + subject
+    return record.get("Is Update") in ("yes", "no") and all(record.get(name) == value for name, value in (
+        ("Case ID", plan.case_id), ("Team", plan.team), ("Recipient", plan.recipient),
+        ("Product", plan.product), ("Issue Type", plan.issue), ("Agent 2 Summary", plan.summary),
+        ("Classified Message IDs", json.dumps(list(plan.ids))),
+        ("Outbound Message-ID", outbound_id(plan.notification_id)),
+        ("Subject", subject),
+    ))
+
+
+def intended_record(plan, update):
+    subject = f"[{plan.case_id}] {plan.team} — {plan.issue}"
+    if update:
+        subject = "[Update] " + subject
+    return dict(zip(ASSIGNMENT_HEADERS, [plan.notification_id, plan.case_id, json.dumps(list(plan.ids)),
+        plan.team, plan.recipient, "Intended", "", "", "Intent saved before Gmail send.", subject,
+        plan.product, plan.issue, plan.summary, "yes" if update else "no", outbound_id(plan.notification_id)]))
+
+
+def show(plan):
+    print(" | ".join(display_text(value) for value in (plan.case_id, plan.product or "-", plan.issue or "-",
+        plan.team or "-", plan.recipient or "-", plan.status, plan.reason)), flush=True)
+
+
+def run_routes(store, *, dry_run=True, case_id=None, sender=None):
+    counts = Counter(sent=0, reconciled=0, skipped=0, review=0, awaiting=0, errors=0)
+    plans = store.plans()
+    if case_id and not any(plan.case_id == case_id for plan in plans):
+        raise ProcessingError("Requested case ID was not found; no assignments sent.")
+    if dry_run:
+        for plan in plans:
+            if case_id is None or plan.case_id == case_id:
+                show(plan)
+        return counts
+    if sender is None:
+        raise ProcessingError("Sending requires an explicitly authorized Gmail sender.")
+    sender.verify_account()  # Before tab creation, recovery writes, or any send.
+    store.store.recover()
+    store.init_assignments()
+    # A previously attempted send is never automatically sent again. Even zero
+    # search results can mean delayed indexing rather than non-delivery.
+    for record in store.assignments():
+        if case_id and record.get("Case ID") != case_id:
+            continue
+        if record.get("Delivery Status") not in ("Sending", "Needs review") or not record.get("Outbound Message-ID"):
+            continue
+        try:
+            found = sender.reconcile(record)
+            if found:
+                record.update({"Delivery Status": "Routed", "Gmail Sent-Message ID": found[0],
+                               "Sent Time": found[1], "Reason": "Confirmed in Gmail Sent by stable outbound identifier."})
+                counts["reconciled"] += 1
+            else:
+                record.update({"Delivery Status": "Needs review", "Reason": "No confirmed Sent match; delivery remains uncertain. Do not resend."})
+            store.write(record)
+        except Exception:
+            counts["errors"] += 1
+            # Preserve the attempted-send marker even if reconciliation/write fails.
+            print("Delivery reconciliation failed; prior send remains blocked for review.", file=sys.stderr)
+            if store.store.pending.exists():
+                return counts
+            try:
+                record["Delivery Status"] = "Needs review"
+                record["Reason"] = "Sent reconciliation failed; delivery is uncertain. Do not resend."
+                store.write(record)
+            except Exception:
+                return counts
+    for plan in store.plans():
+        if case_id and plan.case_id != case_id:
+            continue
+        show(plan)
+        if plan.status != "Ready":
+            counts[{"Routed": "skipped", "Awaiting classification": "awaiting"}.get(plan.status, "review")] += 1
+            continue
+        history = store.assignments()
+        current = next((row for row in history if row.get("Notification ID") == plan.notification_id), None)
+        record = current or intended_record(plan, any(row.get("Case ID") == plan.case_id and row.get("Delivery Status") == "Routed" for row in history))
+        try:
+            if current is None:
+                store.write(record)  # No send until the intended assignment is confirmed saved.
+            record["Delivery Status"] = "Sending"
+            record["Reason"] = "Send attempt reserved; any uncertain outcome requires reconciliation."
+            store.write(record)  # Durable at-most-one attempt, even across a crash.
+            try:
+                sent_id, sent_time = sender.send(record)
+            except Exception:
+                record["Delivery Status"] = "Needs review"
+                record["Reason"] = "Gmail send outcome uncertain; reconcile Sent before any further action."
+                store.write(record)
+                counts["review"] += 1
+                print(f"{plan.case_id} | Needs review | Gmail send outcome uncertain; no automatic resend.", flush=True)
+                continue
+            record.update({"Delivery Status": "Routed", "Gmail Sent-Message ID": sent_id,
+                           "Sent Time": sent_time, "Reason": "Gmail confirmed the send."})
+            store.write(record)
+            counts["sent"] += 1
+            print(f"{plan.case_id} | Routed | Gmail confirmed the assignment.", flush=True)
+        except Exception:
+            counts["errors"] += 1
+            print(f"{plan.case_id} | Write failed or uncertain; stopping. Preserve recovery state and rerun.", file=sys.stderr)
+            break
+    print("Routing: " + " | ".join(f"{key}: {counts[key]}" for key in ("sent", "reconciled", "skipped", "review", "awaiting", "errors")), flush=True)
+    return counts
+
+
+def route_command(*, dry_run=True, case_id=None):
+    from complaint_router.gmail_auth import SetupError
+    from complaint_router.sheets_auth import connect, spreadsheet_id
+
+    try:
+        workbook = spreadsheet_id()
+        service = connect(persist_token=not dry_run, allow_authorization=not dry_run)
+        store = RoutingStore(SheetsStore(service, workbook))
+        if dry_run:
+            counts = run_routes(store, dry_run=True, case_id=case_id)
+        else:
+            from complaint_router.gmail_sender import connect as send_connect
+
+            sender = GmailSender(send_connect())
+            with workbook_lock(store.store.directory):
+                counts = run_routes(store, dry_run=False, case_id=case_id, sender=sender)
+        return int(counts["errors"] > 0 or counts["review"] > 0)
+    except (SetupError, ProcessingError) as error:
+        print(f"Routing stopped: {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nRouting stopped. Keep recovery state; an attempted send must be reconciled before retry.")
+        return 130
+    except Exception:
+        print("Routing failed. Check Sheets/Gmail authorization and preserve recovery state; no automatic resend.", file=sys.stderr)
+        return 1

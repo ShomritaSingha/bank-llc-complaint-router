@@ -32,7 +32,7 @@ def spreadsheet_id():
     return value
 
 
-def connect():
+def connect(*, persist_token=True, allow_authorization=True):
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
     from google_auth_oauthlib.flow import InstalledAppFlow
@@ -53,19 +53,23 @@ def connect():
         if credentials and credentials.expired and credentials.refresh_token:
             credentials.refresh(Request())
         else:
+            if not allow_authorization:
+                raise SetupError("Dry run requires existing Sheets authorization. Run sheets init separately first.")
             credentials = InstalledAppFlow.from_client_secrets_file(str(CREDENTIALS), SCOPES).run_local_server(
                 host="localhost", port=0, prompt="select_account consent", include_granted_scopes="false",
                 timeout_seconds=180, authorization_prompt_message="Opening Sheets authorization in your browser...",
             )
         if set(credentials.granted_scopes or credentials.scopes or []) != set(SCOPES):
             raise SetupError("Sheets read/write consent was not granted. Authorize the Sheets token again.")
-        STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
-        temporary = TOKEN.with_suffix(".json.tmp")
-        fd = os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
-        with os.fdopen(fd, "w") as stream:
-            stream.write(credentials.to_json())
-        temporary.chmod(0o600)
-        temporary.replace(TOKEN)
-    TOKEN.chmod(0o600)
+        if persist_token:
+            STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+            temporary = TOKEN.with_suffix(".json.tmp")
+            fd = os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+            with os.fdopen(fd, "w") as stream:
+                stream.write(credentials.to_json())
+            temporary.chmod(0o600)
+            temporary.replace(TOKEN)
+    if persist_token:
+        TOKEN.chmod(0o600)
     http = google_auth_httplib2.AuthorizedHttp(credentials, http=httplib2.Http(timeout=30))
     return build("sheets", "v4", http=http, cache_discovery=False)

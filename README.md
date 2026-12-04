@@ -14,7 +14,8 @@ Step 3A adds Agent 1's intake preview, using Groq or an explicitly offline mock
 demo. It creates temporary cases in memory and links identifiable follow-ups.
 Step 3B adds persistent case tracking in an existing Google Sheets workbook.
 Agent 2 classifies saved cases with supporting evidence. Customer acknowledgments,
-Agent 3 routing, workers, and a frontend remain for later steps. Keep all demos fictional
+Team routing uses fixed Python rules and an explicit send command. Workers,
+automatic orchestration, and a frontend remain for later steps. Keep all demos fictional
 and real complaint data out of this public repository.
 
 ## macOS setup
@@ -565,6 +566,175 @@ demo, and persistence tests are included. These tests mock Groq and Sheets;
 they do not establish live model behavior or perform a live workbook write.
 Team assignment, routing, acknowledgments, and outgoing emails are outside
 this milestone.
+
+## Team routing and assignment emails (no LLM calls)
+
+Routing reads Agent 2's actual named columns from `Complaint Summary`: `Case ID`,
+`Product`, `Issue Type`, `Agent 2 Summary`, and `Classified Message IDs`. It uses
+ordinary Python only: no Groq client, language model, or LangGraph handoff runs.
+Intake, preview, demo, and classification commands remain available; none
+automatically triggers routing or sends assignment emails.
+
+### Prepare Team Directory in your workbook
+
+Create or use the **Team Directory** tab in the configured workbook. It must
+have **Team** and **Email** headers and exactly one row for each responsible
+team. Enter your teammates' actual addresses **only in the workbook**:
+
+| Product mapping | Team value | Email cell |
+| --- | --- | --- |
+| Credit card | Card Services | Enter the responsible teammate's address locally |
+| Personal loan | Loan Servicing | Enter the responsible teammate's address locally |
+| Deposit account | Banking Services | Enter the responsible teammate's address locally |
+
+Optional **Product** and/or **Dept** columns are allowed. If nonempty, Product
+must agree with the product in the table above and Dept must agree with Team.
+Team matching ignores capitalization and extra spaces. Each Email cell must
+contain one bare address; display names, multiple addresses, missing/invalid
+addresses, duplicate team rows, and conflicting directory values require review.
+Addresses are never taken from the customer/sender, Groq output, or `.env`.
+Do not commit directory exports or teammates' real addresses.
+
+Unclassified cases display **Awaiting classification**. Unknown products,
+conflicting existing `Team`, `Dept`, `Department`, or `Assigned Team` case values,
+and unsafe/missing recipients display **Needs review** with a reason. Blocked
+cases are not sent. Existing case rows and Agent 2 output are not rewritten by
+routing. These planning statuses are shown in the terminal; delivery attempts
+are tracked separately in Assignments.
+
+### First command: inspect without side effects
+
+From the existing checkout with your environment active:
+
+```sh
+source .venv/bin/activate
+python -m complaint_router route --dry-run
+```
+
+This prints case ID, product, issue, team, recipient, status, and reason for every
+case. It performs **no workbook or local state writes, no sends, and no Gmail
+send authorization**. It does not create Assignments, recover pending writes,
+open OAuth in a browser, acquire a writer lock, or save refreshed tokens. It uses
+the existing Sheets token, refreshing it in memory if needed. If Sheets needs
+new consent, run the previously documented `sheets init` separately, then retry
+dry run. A dry run never turns into a send as a fallback.
+
+### Authorize the Bank LLC sender while preserving existing credentials
+
+1. In the same Google Cloud project as the existing Desktop OAuth client,
+   ensure **Gmail API** remains enabled. In **Google Auth platform → Data Access**,
+   retain the existing Gmail read-only and Sheets scopes and add
+   `https://www.googleapis.com/auth/gmail.send`.
+2. In **Audience → Test users**, include **bankllcmaryland@gmail.com** while the
+   OAuth app is in Testing. Use this exact Google account for sending; it must
+   be accessible to you. The application does not use aliases to bypass this check.
+3. Verify the new token and delivery recovery files are ignored/untracked:
+
+   ```sh
+   git check-ignore -v .env config/gmail/credentials.json config/gmail/token.json config/sheets/token.json config/gmail-send/token.json config/sheets/state/probe/pending.json
+   git ls-files -- .env config/gmail/credentials.json config/gmail/token.json config/sheets/token.json config/gmail-send config/sheets/state
+   ```
+
+   The first command must match every path; the second must print nothing.
+4. After reviewing a dry run, use an actual case ID from that output for the
+   first live assignment (replace `CASE_ID`):
+
+   ```sh
+   python -m complaint_router route --send --case-id CASE_ID
+   ```
+
+   On first use, choose **bankllcmaryland@gmail.com** in the browser. The new send
+   authorization requests `gmail.send` plus `gmail.readonly` for account identity
+   and Sent reconciliation. It reuses `config/gmail/credentials.json` and saves
+   a separate private token at **`config/gmail-send/token.json`**. It never
+   replaces the working Gmail read token or Sheets token. If the wrong account
+   was chosen, the command stops before assignment writes/sends; remove **only**
+   `config/gmail-send/token.json`, rerun the single-case command, and select the
+   required sender. Keep `.env` and the other credential files unchanged.
+
+After inspecting the first message and Assignments row, send all ready cases:
+
+```sh
+python -m complaint_router route --send
+```
+
+Each run verifies the sending account through Gmail's profile API before any
+assignment is sent. The From header is fixed to
+`Bank LLC Complaint Desk <bankllcmaryland@gmail.com>`. Only the validated directory
+email goes in To; there are no Cc/Bcc recipients. The fixed template is:
+
+```text
+Subject: [{{case_id}}] {{team}} — {{issue_type}}
+
+Hi {{team}},
+
+Case ID: {{case_id}}
+Product: {{product}}
+Issue: {{issue_type}}
+Summary: {{agent_2_summary}}
+
+Requested action: Please review this case and investigate the reported issue.
+
+Bank LLC Complaint Desk
+```
+
+A newly classified follow-up retains the case ID and prefixes the subject with
+`[Update]`. It uses the updated Agent 2 summary. The new classified ID set must
+strictly extend the sets of earlier routed notifications. A directory/summary
+change alone does not authorize a second email for the same message set; such
+conflicts are shown for review instead of automatically reassigning the case.
+
+### Delivery record and uncertain-send recovery
+
+Only the send path creates or extends **Assignments**. Existing rows/custom
+columns are preserved. It stores notification ID, case ID, classified message
+IDs, team, recipient, delivery status, Gmail sent-message ID, sent time, reason,
+and the exact template fields/outbound Message-ID. Writes use literal string
+cells and the existing private Sheets recovery journal.
+
+The notification identifier is stable for the workbook, permanent case ID, and
+sorted classified Gmail message set. It becomes the outbound MIME `Message-ID`
+and is saved with the intended assignment **before** Gmail is called. A second
+confirmed Sheets write reserves the send attempt with status **Sending**.
+Gmail requests use no application-level retries. Only a confirmed Gmail response
+or a verified Sent match permits status **Routed**. Unchanged routed assignments
+are skipped; one new classified follow-up produces one update notification.
+
+If delivery is uncertain, a later run searches Gmail Sent using
+`rfc822msgid:` and verifies the outbound Message-ID, sender, recipient, subject,
+and SENT label. A single confirmed match records its Gmail ID/time without
+resending. No match, conflicting matches, or a failed lookup leaves **Needs
+review**; the application never treats absence from search as proof of
+non-delivery. Later runs may reconcile after Gmail indexing catches up. Until
+an earlier notification is resolved, a newer update for that case is blocked.
+The Gmail API has no transactional send-and-Sheets-write operation, so the
+application conservatively favors manual review over a duplicate email.
+
+Keep `config/sheets/state` after any interrupted command. A saved Gmail
+confirmation in a pending Sheets journal can be recovered without another send.
+A crash after reserving a send but before making it may still require review;
+do not reset markers or delete rows to force another attempt. Review Gmail Sent
+and the record locally. The existing one-writer-per-workbook rule applies:
+use one Mac/writer and do not sort or structurally edit managed rows during
+sending/recovery. No automatic routing orchestration or dashboard is added.
+
+### Verification
+
+```sh
+python -m unittest discover -s tests -v
+python -m pip check
+```
+
+Tests use fictional directory addresses and mocked Gmail/Sheets. They cover
+the three mappings, invalid/missing/ambiguous recipients, wrong account,
+side-effect-free dry run, one-case sending, unchanged deduplication, follow-up
+updates, uncertain delivery/Sent reconciliation, preserved OAuth tokens, and
+pending-write recovery. Existing inbox, intake, preview, classification, and
+persistence tests are included. No live assignment emails were sent during
+implementation; first perform the dry run, then the explicit single-case test.
+See Google's [sending guide](https://developers.google.com/workspace/gmail/api/guides/sending),
+[Gmail scopes](https://developers.google.com/workspace/gmail/api/auth/scopes), and
+[Sent search documentation](https://developers.google.com/workspace/gmail/api/guides/filtering).
 
 ## Team workflow
 

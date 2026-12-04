@@ -120,9 +120,19 @@ class SheetsStore:
         plan = json.loads(self.pending.read_text())
         if plan["spreadsheet_id"] != self.id:
             raise ProcessingError("Recovery journal belongs to another workbook.")
-        properties, data = self.snapshot()
+        properties = self.metadata()
+        data = {}
+        for title in {edit["title"] for edit in plan["edits"]}:
+            if title not in properties:
+                raise ProcessingError("Recovery target tab is missing; preserve the journal for review.")
+            rows = self.rows(title, properties[title])
+            width = len(rows[0]) if rows else 0
+            data[title] = [row + [""] * max(0, width - len(row)) for row in rows]
         for edit in plan["edits"]:
             title, row = edit["title"], edit["row"]
+            expected_headers = edit.get("headers", HEADERS.get(title, []))
+            if expected_headers and (not data[title] or data[title][0][:len(expected_headers)] != expected_headers):
+                raise ProcessingError("Recovery target headers changed; preserve the journal for review.")
             if properties[title]["sheetId"] != edit["sheet_id"]:
                 raise ProcessingError("Tracking tab changed during recovery; preserve the journal and review it locally.")
             width = len(edit["after"])
@@ -187,7 +197,8 @@ class SheetsStore:
                 plan["requests"].append({"updateSheetProperties": {"properties": {"sheetId": prop["sheetId"],
                     "gridProperties": {"rowCount": index + 1000}}, "fields": "gridProperties.rowCount"}})
             before = data[title][index] if index < len(data[title]) else [""] * width
-            plan["edits"].append({"title": title, "sheet_id": prop["sheetId"], "row": index, "before": before, "after": row})
+            plan["edits"].append({"title": title, "sheet_id": prop["sheetId"], "row": index,
+                                  "headers": data[title][0], "before": before, "after": row})
             plan["requests"].append(cells(prop["sheetId"], index, row))
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         temporary = self.pending.with_suffix(".tmp")

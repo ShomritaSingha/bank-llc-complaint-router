@@ -30,6 +30,11 @@ def main() -> int:
     sheets.add_subparsers(dest="sheets_command", required=True).add_parser("init", help="Create tracking tabs safely")
     classify = commands.add_parser("classify", help="Classify saved cases with Agent 2")
     classify.add_argument("--save", action="store_true", required=True, help="Save validated classification to Sheets")
+    route = commands.add_parser("route", help="Route classified cases without an LLM")
+    route_mode = route.add_mutually_exclusive_group(required=True)
+    route_mode.add_argument("--dry-run", action="store_true", help="Read and show plans; no writes or Gmail send authorization")
+    route_mode.add_argument("--send", action="store_true", help="Send ready assignments from Bank LLC")
+    route.add_argument("--case-id", help="Restrict routing to one exact permanent case ID")
     args = parser.parse_args()
     if args.command is None:
         print("Bank LLC complaint router is ready.")
@@ -50,6 +55,10 @@ def main() -> int:
         from complaint_router.classify import classify_command
 
         return classify_command()
+    if args.command == "route":
+        from complaint_router.routing import route_command
+
+        return route_command(dry_run=args.dry_run, case_id=args.case_id)
 
     from complaint_router.gmail_auth import connect
     from complaint_router.inbox import run_checks, timestamp
