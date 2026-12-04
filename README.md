@@ -175,16 +175,13 @@ the updated inbox total. New message IDs are announced once per watch session;
 an arrival burst of more than 10 is shown in full. The initial snapshot shows
 at most 10. Restarting watch starts a new snapshot and new in-memory ID history.
 
-The total comes specifically from the INBOX label's `messagesTotal`, not a
-thread count or list estimate. Message listing uses only `labelIds=["INBOX"]`,
-with no sender, subject, unread, or complaint filters. All pages are read so
-messages cannot be missed at a page boundary. Only IDs, Gmail's `internalDate`
-received timestamp, and Subject metadata are requested; no bodies, attachments,
-or snippets are fetched. The app sorts by `internalDate` rather than assuming
-list response order. Metadata is cached in memory during watch, so subsequent
-polls fetch metadata only for previously unseen IDs. Large inboxes can therefore
-make the initial check slower; the 15-second delay starts after each check ends.
-Times display in your Mac's local timezone with a UTC offset.
+- The total comes specifically from the INBOX label's `messagesTotal`, not a thread count or list estimate.
+- Message listing uses only `labelIds=["INBOX"]`, with no sender, subject, unread, or complaint filters. All pages are read so
+messages cannot be missed at a page boundary.
+- Only IDs, Gmail's `internalDate` received timestamp, and Subject metadata are requested; no bodies, attachments, or snippets are fetched. The app sorts by `internalDate` rather than assuming list response order. Metadata is cached in memory during watch, so subsequent
+polls fetch metadata only for previously unseen IDs.
+Large inboxes can therefore make the initial check slower; the 15-second delay starts after each check ends.
+- Times display in your Mac's local timezone with a UTC offset.
 
 An empty inbox prints `Total inbox messages: 0` and `Inbox is empty.` A failed
 check prints an error and never an empty snapshot. A one-time check exits with
