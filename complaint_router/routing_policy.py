@@ -42,6 +42,7 @@ class Assignment:
     status: str = "Awaiting classification"
     reason: str = "Agent 2 classification is incomplete."
     notification_id: str = ""
+    resolution_plan: str = ""
 
 
 def resolve(case, directory, workbook):

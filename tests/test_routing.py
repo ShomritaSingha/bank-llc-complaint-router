@@ -18,15 +18,19 @@ from complaint_router.routing import ASSIGNMENTS, RoutingStore, intended_record,
 from complaint_router.routing_policy import TEAMS, resolve
 from complaint_router.sheets_store import CASES, SheetsStore
 from test_sheets import FakeSheets
+from complaint_router.assess import PLAN, PLAN_IDS, FINGERPRINT, classification_fingerprint
 
-HEADERS = ["Case ID", "Product", "Issue Type", "Agent 2 Summary", "Classified Message IDs"]
+HEADERS = ["Case ID", "Product", "Issue Type", "Agent 2 Summary", "Classified Message IDs", PLAN, PLAN_IDS, FINGERPRINT]
 DIRECTORY = [{"Team": team, "Email": name + "@example.invalid"} for name, team in
              (("card", "Card Services"), ("loan", "Loan Servicing"), ("banking", "Banking Services"))]
 
 
 def case(number=1, product="Credit card"):
-    return dict(zip(HEADERS, [f"CASE-{number}", product, "Fictional reported issue",
+    result = dict(zip(HEADERS[:5], [f"CASE-{number}", product, "Fictional reported issue",
                 "The customer reports a fictional issue.", json.dumps([f"fictional-{number}"])]))
+    result.update({PLAN: "Unverified proposal for team review. Verify records; if confirmed, evaluate correction. Draft customer reply: We can review this report.",
+                   PLAN_IDS: result["Classified Message IDs"], FINGERPRINT: classification_fingerprint(result)})
+    return result
 
 
 class DeliveryGmail:
@@ -175,6 +179,26 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(self.gmail.attempts, 3)
         self.assertEqual(len(self.store.assignments()), 3)
 
+    def test_missing_or_stale_draft_blocks_new_send_without_model_call(self):
+        row = self.api.tabs[CASES]["rows"][1]
+        for name in (PLAN, PLAN_IDS, FINGERPRINT):
+            original = row[HEADERS.index(name)]
+            row[HEADERS.index(name)] = ""
+            with patch("groq.Groq", side_effect=AssertionError("routing cannot draft")):
+                counts, _, _ = self.run_routes(dry_run=False, case_id="CASE-1")
+            self.assertEqual((counts["sent"], counts["awaiting_draft"]), (0, 1))
+            row[HEADERS.index(name)] = original
+        self.assertEqual(self.gmail.attempts, 0)
+
+    def test_changing_saved_draft_never_resends_confirmed_notification(self):
+        self.run_routes(dry_run=False, case_id="CASE-1")
+        before = deepcopy(self.store.assignments()[0])
+        self.api.tabs[CASES]["rows"][1][HEADERS.index(PLAN)] = "Updated unverified proposal for human review."
+        counts, _, _ = self.run_routes(dry_run=False, case_id="CASE-1")
+        self.assertEqual((counts["sent"], counts["skipped"]), (0, 1))
+        self.assertEqual(self.store.assignments()[0], before)
+        self.assertEqual(self.gmail.attempts, 1)
+
     def test_wrong_sender_stops_before_assignment_writes(self):
         self.gmail.account = "wrong@example.invalid"
         before = deepcopy(self.api.tabs)
@@ -188,6 +212,8 @@ class RoutingTests(unittest.TestCase):
         row = self.api.tabs[CASES]["rows"][1]
         row[4] = '["fictional-1", "fictional-receipt"]'
         row[3] = "The customer now provides the fictional receipt."
+        row[HEADERS.index(PLAN_IDS)] = row[4]
+        row[HEADERS.index(FINGERPRINT)] = classification_fingerprint(dict(zip(HEADERS, row)))
         counts, _, _ = self.run_routes(dry_run=False, case_id="CASE-1")
         self.assertEqual(counts["sent"], 1)
         message = self.gmail.sent[-1]["message"]
@@ -303,7 +329,7 @@ class RoutingTests(unittest.TestCase):
 
     def test_case_headers_are_resolved_by_name_not_position(self):
         rows = self.api.tabs[CASES]["rows"]
-        order = [3, 1, 4, 0, 2]
+        order = [3, 1, 4, 0, 2, *range(5, len(HEADERS))]
         self.api.tabs[CASES]["rows"] = [[row[i] for i in order] for row in rows]
         counts, _, _ = self.run_routes(dry_run=False, case_id="CASE-1")
         self.assertEqual(counts["sent"], 1)

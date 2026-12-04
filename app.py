@@ -8,7 +8,7 @@ import streamlit as st
 from complaint_router.dashboard import (
     DashboardReadError, STATUSES, category_counts, complaint_category, complaint_subject,
     filter_cases, filter_complaints, load_dashboard, redact_addresses,
-    EASTERN, filter_case_scope, parsed_time, recent_activity, routing_label, status_counts, time_to_route,
+    EASTERN, filter_case_scope, parsed_time, recent_activity, routing_label, status_counts,
 )
 from complaint_router.routing_policy import TEAMS
 
@@ -103,35 +103,18 @@ def select_event(case_id):
     st.session_state.selected_case = case_id
 
 
-def render_activity_and_chart(cases):
-    import altair as alt
-
-    chart, activity = st.columns([1, 1], gap="large")
-    with chart:
-        st.subheader("Time to route")
-        values = time_to_route(cases)
-        if values:
-            plot = alt.Chart(alt.Data(values=values)).mark_bar(color="#507957", cornerRadiusEnd=3).encode(
-                x=alt.X("Minutes to route:Q", title="Minutes to first confirmed assignment"),
-                y=alt.Y("Case ID:N", title=None, sort="-x", axis=alt.Axis(labelLimit=110)),
-                tooltip=["Case ID:N", "Team:N", alt.Tooltip("Minutes to route:Q", format=".2f")],
-            ).properties(height=max(180, min(360, len(values) * 30)))
-            st.altair_chart(plot)
-        else:
-            st.info("No valid first-assignment timing in this selection.")
-        st.caption("Original complaint receipt → first confirmed send. Updates do not restart the clock; missing or invalid timing is omitted.")
-    with activity:
-        with st.container(key="activity_feed"):
-            st.subheader("Recent activity")
-            events = recent_activity(cases)
-            for event in events:
-                when = parsed_time(event["time"]).astimezone(EASTERN).strftime("%b %d, %Y · %I:%M %p %Z")
-                label = f"{when} · {event['Event']}\n{event['Case ID']} · {event['Team']}"
-                st.button(label, key="activity_" + event["key"], on_click=select_event,
-                          args=(event["Case ID"],), width="stretch")
-            if not events:
-                st.info("No recorded activity in this selection.")
-            st.caption("Five latest saved receipt/send events. Select an event to open its case.")
+def render_activity(cases):
+    with st.container(key="activity_feed"):
+        st.subheader("Recent activity")
+        events = recent_activity(cases)
+        for event in events:
+            when = parsed_time(event["time"]).astimezone(EASTERN).strftime("%b %d, %Y · %I:%M %p %Z")
+            label = f"{when} · {event['Event']}\n{event['Case ID']} · {event['Team']}"
+            st.button(label, key="activity_" + event["key"], on_click=select_event,
+                      args=(event["Case ID"],), width="stretch")
+        if not events:
+            st.info("No recorded activity in this selection.")
+        st.caption("Five latest saved receipt/send events. Select an event to open its case.")
 
 
 def render_card(category, label, count, icon):
@@ -213,7 +196,7 @@ def dashboard():
         category = st.selectbox("Category", ["All", "Credit Card", "Loan", "Banking"], key="complaint_category")
         cases = filter_complaints(scoped, category, search)
         render_table(cases, counts["All"])
-        render_activity_and_chart(cases)
+        render_activity(cases)
         options = [case["Case ID"] for case in cases]
         if st.session_state.get("selected_case") not in options:
             st.session_state.selected_case = None
@@ -237,6 +220,13 @@ def dashboard():
             st.caption("Evidence Gmail message ID: " + (case["Evidence Message ID"] or "Not recorded"))
             if case["Status"] == "Awaiting classification" and case["Summary"]:
                 st.info("The saved summary predates a newer linked email awaiting classification.")
+            st.markdown("**Draft resolution plan**")
+            st.caption("Draft · Requires human review.")
+            draft = case["Draft Resolution Plan"]
+            if draft.strip():
+                st.text(draft)
+            else:
+                st.info("No resolution plan drafted yet.")
             st.markdown(f"**Linked emails · {len(case['emails'])} messages → one case ID**")
             st.dataframe(safe_rows(case["emails"], ["Gmail Message ID", "Received Time", "Subject", "Intake Decision"]), hide_index=True, width="stretch")
             st.markdown("**Team assignment history**")

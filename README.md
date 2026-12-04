@@ -15,18 +15,21 @@ sender or conversation remain separate. No subject or sender search is required.
 Step 3A adds Agent 1's intake preview, using Groq or an explicitly offline mock
 demo. It creates temporary cases in memory and links identifiable follow-ups.
 Step 3B adds persistent case tracking in an existing Google Sheets workbook.
-Agent 2 classifies saved cases with supporting evidence. Team routing uses fixed
-Python rules. An optional polling worker runs intake, classification, and team
+Agent 2 classifies saved cases with supporting evidence. Agent 3 saves a draft
+resolution proposal for human review. Team routing uses fixed Python rules.
+An optional polling worker runs intake, classification, resolution drafting, and team
 assignment delivery in order. A local read-only Streamlit dashboard displays
 the saved workbook. Customer acknowledgments remain for later steps. Keep all demos fictional
 and real complaint data out of this public repository.
 
 ## Architecture
 
-The Python worker runs intake, classification, and routing in order and resumes
+The Python worker runs intake, classification, resolution drafting, and routing in order and resumes
 unfinished work from Sheets. LangGraph handles the **saved-intake eligibility
-check and Agent 2 handoff**; polling, case persistence, recipient lookup, and
-email delivery are ordinary Python.
+check and Agent 2 handoff**. Python runs Agent 3 after classification, validates
+saved draft freshness, and handles polling, case persistence, recipient lookup,
+and email delivery. Worker cycles batch Sheets reads and use bounded backoff
+for HTTP 429 responses.
 
 ```mermaid
 flowchart TD
@@ -42,9 +45,12 @@ flowchart TD
     G -->|Sender's open cases| C
 
     G -->|Saved NEW_COMPLAINT or FOLLOW_UP linked to a case| LG["LangGraph<br/>saved_intake eligibility → agent_2"]
-    LG --> H["Agent 2 · Groq product, issue, summary, quoted evidence<br/>Python skips unchanged cases and validates output"]
+    LG --> H["Agent 2 · Groq product, issue, summary, excerpt selection<br/>Python resolves exact source text and Gmail message ID"]
     H -->|Save validated classification| G
-    H -->|Current validated case| I["Python router · product-to-team rules, no LLM calls"]
+    H -->|Latest validated classification| A3["Agent 3 · Groq draft resolution and customer reply<br/>Python saves proposal tied to classification"]
+    A3 -->|Save draft and source message IDs| G
+    A3 -->|Draft matches latest classification| I["Python router · product-to-team rules, no LLM calls"]
+    A3 -->|Drafting fails| R
     H -->|Classification fails| R["Hold this case; retry next worker cycle"]
     R --> B
     J[("Google Sheets · Team Directory")] -->|Unique matching team email| I
@@ -52,17 +58,17 @@ flowchart TD
     I --> N["Python delivery guard<br/>Verify Bank LLC sender; skip unchanged notifications"]
     N -->|Persist intent before sending| L[("Google Sheets · Assignments")]
     L -->|Existing delivery state| N
-    N -->|Ready notification with saved intent| S["Gmail send · Bank LLC Complaint Desk"]
+    N -->|Ready notification with saved intent| S["One internal team email<br/>Case summary, proposed resolution, draft customer reply"]
     S --> K["Responsible team's inbox"]
     S -->|Confirmed Gmail sent-message ID and time| L
     S -->|Uncertain outcome; next run| U["Reconcile Gmail Sent by stable outbound ID<br/>Otherwise Needs review; no automatic resend"]
     U --> L
 
-    G --> M["Streamlit dashboard · read-only saved records"]
+    G --> M["Streamlit dashboard · read-only saved records<br/>Complaint filters, full-width activity, selected case draft"]
     L --> M
 ```
 
-- **Groq powers the two agents.** Python handles case IDs, recipient lookup, and email delivery; routing makes no LLM calls.
+- **Groq powers the three agents.** Python handles case IDs, recipient lookup, and email delivery; routing makes no LLM calls.
 - **Case IDs link related emails.** A follow-up updates the original case, so it does not increase the unique complaint count.
 - **The worker and Streamlit run separately.** The dashboard reads saved records, so refreshing it never triggers a model call or resends an email.
 
@@ -501,8 +507,11 @@ Agent 2 reads permanent cases from `Complaint Summary` and loads only their
 linked `NEW_COMPLAINT` and `FOLLOW_UP` rows from `Email Log`, in received-time
 order. Matching is by **exact permanent case ID**, not sender, product, or thread:
 two card complaints from one sender remain two separate classification inputs.
-Only linked email subjects, bodies, message IDs, and received times are sent to
-the model; unrelated cases and inferred descriptions are not added as evidence.
+Python copies the linked subjects and bodies into numbered literal excerpts of
+at most 500 characters, with case-scoped excerpt IDs, source Gmail message IDs,
+and received times. These excerpts are sent to the model; unrelated cases and
+inferred descriptions are not added as evidence. Emails without a subject use
+body excerpts normally.
 
 Install the new LangGraph dependency in the existing environment:
 
@@ -548,9 +557,13 @@ The inspectable `AGENT_2_SYSTEM_PROMPT` lives in `complaint_router/classify.py`.
 It instructs the model to preserve details such as checking versus savings,
 incorporate meaningful follow-up information, describe the customer's report,
 and avoid unsupported cause/resolution claims. Python validates the exact JSON
-fields, types, length bounds, and allowed product label. It also verifies the
-cited message belongs to this exact case and the quote occurs verbatim in that
-email's subject or body. This evidence check does not independently prove every
+fields, types, length bounds, and allowed product label. Groq returns only
+`product`, `issue_type`, `summary`, and one supplied `excerpt_id`. Python rejects
+missing, invalid, or out-of-case IDs and resolves the selection to the exact
+original excerpt and Gmail message ID, saving them in the existing Evidence
+columns. The model does not have to reproduce or format a quotation. Python
+still verifies that the source belongs to this exact case and the selected text
+occurs verbatim in its subject or body. This evidence check does not independently prove every
 statement in the model's summary; review summaries against the linked emails.
 
 An unchanged ordered message-ID list with an already valid saved result is
@@ -724,6 +737,9 @@ Product: {{product}}
 Issue: {{issue_type}}
 Summary: {{agent_2_summary}}
 
+Proposed resolution — for team review
+{{saved_draft_resolution_plan_including_draft_customer_reply}}
+
 Requested action: Please review this case and investigate the reported issue.
 
 Bank LLC Complaint Desk
@@ -790,6 +806,79 @@ See Google's [sending guide](https://developers.google.com/workspace/gmail/api/g
 [Sent search documentation](https://developers.google.com/workspace/gmail/api/guides/filtering).
 
 ## Polling worker
+
+### Agent 3: draft a resolution plan without sending email
+
+Agent 3 uses the existing `GROQ_API_KEY` and the configured Agent 2 model
+(`CLASSIFY_MODEL`, falling back to `INTAKE_MODEL`). It makes one completion call
+for each changed case, using Agent 2's latest product, issue, summary, supporting
+quote, source message ID, and classified message IDs. It validates the structured
+proposal before saving it. No new credentials or OAuth scopes are required.
+
+From the repository root on macOS:
+
+```sh
+source .venv/bin/activate
+python -m pip install -e .
+python -m complaint_router assess --save --case-id CASE_ID
+```
+
+Replace `CASE_ID` with an exact permanent ID from Complaint Summary. The
+standalone command saves a proposal in Sheets and **sends no email**. Stop a
+running worker before using this command: it shares the workbook writer lock.
+Existing inbox, intake, classification, and routing commands remain available.
+
+Agent 3 safely appends these columns to the existing case tab, preserving data:
+
+| Column | Saved value |
+| --- | --- |
+| Draft Resolution Plan | Actions now, verification steps, conditional remedies, and a draft customer reply for human review |
+| Assessed Message IDs | Classified Gmail message IDs used for the draft |
+| Assessment Fingerprint | Hash of the exact case ID and Agent 2 classification, including evidence |
+
+The proposal uses conditional language for unverified causes and remedies. It is
+not an approved resolution. The customer reply is included only in the internal
+team email for review; this backend does not send customer replies.
+
+An unchanged assessment skips Groq entirely. A new follow-up or a changed Agent 2
+summary/evidence makes the previous draft stale, even when the message IDs are
+unchanged. Failed drafting preserves the previous proposal, keeps the case
+eligible for retry, and holds only that case. The worker performs assessment in
+Python after the existing LangGraph Agent 2 handoff and before routing. A
+standalone `route --send` also requires a matching saved draft for every new
+notification, and never calls Groq to create one. Dry run shows
+`Awaiting resolution plan` if it is missing or stale.
+
+The draft is frozen in the intended Assignments record before a send attempt.
+Notification IDs still use the permanent case ID and classified message set:
+backfilling or changing a draft does **not** resend an already-routed assignment.
+A newly classified follow-up needs a fresh draft, then gets one `[Update]`
+email under the same case ID. Existing directory mismatch and uncertain-send
+review holds remain in force. The Sheets batched-read/429 backoff fix and the
+single-writer lock remain active.
+
+Run the targeted and complete credential-free tests:
+
+```sh
+python -m unittest discover -s tests -p 'test_assess.py'
+python -m unittest discover -s tests -p 'test_worker.py'
+python -m unittest discover -s tests -p 'test_routing.py'
+python -m unittest discover -s tests -p 'test_sheets_requests.py'
+python -m unittest discover -s tests
+```
+
+After local review, the live backend command is:
+
+```sh
+python -m complaint_router worker --once
+```
+
+This command **can send ready team assignments**. Implementation verification
+used mocked services only: live Groq drafting, real workbook column updates, and
+receipt of the plan-bearing team email still need an authorized live check.
+Streamlit and `app.py` are unchanged.
+
+### Run the worker
 
 The worker reuses saved intake, the existing LangGraph Agent 2 handoff, and the
 ordinary Python router, in that order. **It is a live pipeline:** it sends demo
@@ -864,15 +953,51 @@ Routine stage chatter is suppressed, including email subjects, recipients,
 model prompts, and case summaries. Each completed cycle prints one short line:
 
 ```text
-[timestamp] emails logged: 1 | cases classified: 1 | assignments sent: 1 | errors: 0
+[timestamp] emails logged: 1 | cases classified: 1 | assignments sent: 1 | drafts saved: 1 | awaiting draft: 0 | needs review: 0 | awaiting classification: 0 | errors: 0
 ```
 
 Counts describe confirmed new work in that cycle. Reconciled previous deliveries
-are not counted as newly sent emails. Errors include failed stages and routing
-items needing review. Continuous mode retries ordinary failures after the usual
-delay. If errors persist, stop the worker and use the unchanged standalone
-commands to inspect verbose intake/classification errors or routing dry-run
-reasons. Sheets remains the record of completed work across worker restarts.
+are not counted as newly sent emails. Needs review and Awaiting classification
+are separate case counts, not errors. Errors count failed operations, including
+an uncertain send attempt; later polls keep an unresolved delivery under review
+without automatically retrying the send. `--once` exits with status 1 for actual
+errors, not for review/awaiting cases alone.
+
+When an issue occurs, sanitized diagnostic lines precede the cycle summary:
+
+```text
+[classification] Error | case: CASE-example | Agent 2 evidence is not a verbatim quote from the cited linked email.
+[routing] Held | case: CASE-example | Classification or resolution drafting failed; assignment held until retry.
+```
+
+Diagnostics identify intake, classification, or routing, and include a permanent
+case ID when available. Only trusted application reasons and HTTP status codes
+are shown; raw provider exceptions, email subjects/bodies, addresses, prompts,
+and credentials are suppressed. A failed classification holds only that case
+for retry. Continuous mode retries ordinary failures after the usual delay.
+Stop the worker before using standalone save/send commands. Use
+`python -m complaint_router route --dry-run` for a read-only routing inspection;
+`worker --once` is a live processing command and can send ready assignments.
+Sheets remains the record of completed work across worker restarts.
+
+Worker Sheets reads are consolidated within each cycle: one
+`spreadsheets.get` for tab metadata and one `spreadsheets.values.batchGet` for
+Email Log, Complaint Summary, Team Directory (using its normalized actual tab
+name), and Assignments when present. Unchanged cases reuse this snapshot.
+Confirmed fixed-cell writes update the in-memory records; failed/uncertain
+writes discard the cache and retain the existing recovery journal. A new poll
+reads fresh data. Classification still rereads after a model call to detect
+changes during inference. Structural changes can require another read.
+
+Sheets HTTP 429 responses get at most **four attempts**, waiting 2, 4, then 8
+seconds plus up to one second of jitter. A numeric `Retry-After` can extend each
+wait to at most 30 seconds (90 seconds total waiting in the worst case).
+Exhaustion reports the exact API operation, for example
+`Google Sheets API spreadsheets.values.batchGet failed (HTTP 429); 4 attempts`,
+and leaves unfinished work eligible for the next cycle. The original repeated
+reads could exhaust quota at `spreadsheets.values.get`. This retry policy
+applies only to explicit Sheets 429 rejections: uncertain write responses keep
+their recovery journal, and Gmail sends are never automatically retried.
 
 Verification uses fictional Gmail, Sheets, Groq, and delivery doubles. Tests
 cover complaint -> one case/one email, an idle zero-call poll, a same-case
@@ -957,8 +1082,8 @@ date picker, or clear it for all dates. Receipt timestamps are converted to
 saving time. Follow-up dates never move a case into a new date bucket. Saved
 `Status` values Closed/Resolved map to Resolved; other workflow values map to
 Open. This is separate from delivery status and is not inferred from summaries.
-The selected dates and case status apply to cards, table, status strip, and chart
-and are preserved across manual/15-second refreshes. The chart/feed also respect
+The selected dates and case status apply to cards, table, status strip, and activity feed
+and are preserved across manual/15-second refreshes. The feed also respects
 the category and search selections. The collapsed routing queue also respects
 the date/case-status scope; its aggregate workbook metrics remain labeled
 workbook-level diagnostics.
@@ -971,15 +1096,18 @@ case. The table displays **Update pending** when a previously delivered case has
 a newer linked version awaiting classification or delivery. Earlier confirmation
 stays in the case history; it never makes the new version appear Routed.
 
-Below the table, **Time to route** shows minutes from the original complaint's
-receipt to its first confirmed assignment, with exact case IDs and team names
-in chart tooltips. Follow-up update emails do not restart this timer. Cases
-without valid receipt/confirmation times or with negative timing are omitted.
-**Recent activity** lists the five newest saved complaint/follow-up receipt and
+Below the table, full-width **Recent activity** lists the five newest saved complaint/follow-up receipt and
 confirmed-assignment events, newest first, using Eastern timestamp labels. It
 does not invent classification/resolution timestamps that Sheets does not store.
-Click an event to open its case without changing the active filters. The panels
-sit beside each other on desktop and stack on narrow screens.
+Click an event to open its case without changing the active filters. No routing
+duration chart or duration metrics are displayed; saved event and send timestamps
+remain visible.
+
+Case detail reads **Draft Resolution Plan** from the exact selected Complaint
+Summary case ID and displays its literal formatting under **Draft · Requires
+human review.** A missing column or empty cell shows **No resolution plan drafted
+yet.** Displaying or refreshing a saved draft never invokes Agent 3 or writes
+to the workbook.
 
 Full email bodies, sender addresses, and assignment recipient columns are not
 included in the dashboard projection. Visible summaries, subjects, evidence,

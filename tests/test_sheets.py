@@ -32,6 +32,12 @@ class FakeSheets:
     def values(self):
         return self
 
+    def batchGet(self, **kwargs):
+        ranges = kwargs["ranges"]
+        values = [{"range": value, "values": deepcopy(self.tabs[value.split("'", 2)[1]]["rows"])}
+                  for value in ranges]
+        return Mock(execute=Mock(return_value={"valueRanges": values}))
+
     def get(self, **kwargs):
         if "range" in kwargs:
             title = kwargs["range"].split("'", 2)[1]

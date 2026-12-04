@@ -61,18 +61,6 @@ def status_counts(cases):
     return {group: {label: len(ids) for label, ids in counts.items()} for group, counts in groups.items()}
 
 
-def time_to_route(cases):
-    rows = []
-    for case in cases:
-        received = original_received(case)
-        sent = [parsed_time(row.get("Sent Time")) for row in case.get("confirmed", [])]
-        if received and sent and all(value is not None for value in sent) and min(sent) >= received:
-            first = min(sent)
-            rows.append({"Case ID": case["Case ID"], "Minutes to route": (first - received).total_seconds() / 60,
-                         "Team": next(row["Team"] for row in case["confirmed"] if parsed_time(row.get("Sent Time")) == first)})
-    return rows
-
-
 def recent_activity(cases, limit=5):
     events = {}
     for case in cases:
@@ -216,6 +204,7 @@ def project_case(case, logs, history):
                                              + [row.get("Received Time") for row in emails] + [row.get("Sent Time") for row in assignments]),
             "Status": status, "Reason": reason, "Evidence": case.get("Evidence", ""),
             "Evidence Message ID": case.get("Evidence Message ID", ""), "emails": emails,
+            "Draft Resolution Plan": case.get("Draft Resolution Plan", "") or "",
             "assignments": assignments, "confirmed": confirmed}
 
 
@@ -255,7 +244,7 @@ def read_dashboard(service, workbook):
     specs = {
         "Email Log": ("Gmail Message ID", "Thread ID", "Received Time", "Subject", "Intake Decision", "Linked Case ID"),
         "Complaint Summary": ("Case ID", "Product", "Issue Type", "Agent 2 Summary", "Classified Message IDs",
-                              "Evidence", "Evidence Message ID", "Last Activity", "Opened Time", "Team", "Dept", "Department", "Assigned Team", "Status"),
+                              "Evidence", "Evidence Message ID", "Last Activity", "Opened Time", "Team", "Dept", "Department", "Assigned Team", "Status", "Draft Resolution Plan"),
         "Assignments": ("Case ID", "Classified Message IDs", "Team", "Delivery Status", "Gmail Sent-Message ID",
                         "Sent Time", "Reason", "Notification ID", "Is Update", "Product", "Issue Type", "Agent 2 Summary"),
     }

@@ -75,6 +75,8 @@ def make_message(record):
     message.set_content(
         f"Hi {record['Team']},\n\nCase ID: {record['Case ID']}\nProduct: {record['Product']}\n"
         f"Issue: {record['Issue Type']}\nSummary: {record['Agent 2 Summary']}\n\n"
+        + ("Proposed resolution — for team review\n" + record["Draft Resolution Plan"] + "\n\n"
+           if record.get("Draft Resolution Plan") else "") +
         "Requested action: Please review this case and investigate the reported issue.\n\n"
         "Bank LLC Complaint Desk\n"
     )

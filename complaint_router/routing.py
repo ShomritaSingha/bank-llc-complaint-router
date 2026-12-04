@@ -8,12 +8,15 @@ from complaint_router.gmail_sender import GmailSender, outbound_id
 from complaint_router.intake import ProcessingError, display_text
 from complaint_router.routing_policy import resolve, message_ids, normalized
 from complaint_router.sheets_store import CASES, SheetsStore, cells, workbook_lock
+from complaint_router.worker_diagnostics import safe_reason
+from complaint_router.sheets_requests import SheetsRequestError
+from complaint_router.assess import PLAN, current_draft
 
 DIRECTORY = "Team Directory"
 ASSIGNMENTS = "Assignments"
 ASSIGNMENT_HEADERS = ["Notification ID", "Case ID", "Classified Message IDs", "Team", "Recipient",
     "Delivery Status", "Gmail Sent-Message ID", "Sent Time", "Reason", "Subject", "Product",
-    "Issue Type", "Agent 2 Summary", "Is Update", "Outbound Message-ID"]
+    "Issue Type", "Agent 2 Summary", "Is Update", "Outbound Message-ID", PLAN]
 
 
 class RoutingStore:
@@ -100,6 +103,11 @@ class RoutingStore:
                             raise ValueError
                     except (ValueError, KeyError, TypeError):
                         plan.status, plan.reason = "Needs review", "Previous notifications are unresolved or the classified message set is not a follow-up extension."
+            if plan.status == "Ready":
+                if current_draft(case):
+                    plan.resolution_plan = case[PLAN]
+                else:
+                    plan.status, plan.reason = "Awaiting resolution plan", "A saved Agent 3 draft must match the latest classification before sending."
             result.append(plan)
         return result
 
@@ -153,7 +161,7 @@ def intended_record(plan, update):
         subject = "[Update] " + subject
     return dict(zip(ASSIGNMENT_HEADERS, [plan.notification_id, plan.case_id, json.dumps(list(plan.ids)),
         plan.team, plan.recipient, "Intended", "", "", "Intent saved before Gmail send.", subject,
-        plan.product, plan.issue, plan.summary, "yes" if update else "no", outbound_id(plan.notification_id)]))
+        plan.product, plan.issue, plan.summary, "yes" if update else "no", outbound_id(plan.notification_id), plan.resolution_plan]))
 
 
 def show(plan):
@@ -161,7 +169,7 @@ def show(plan):
         plan.team or "-", plan.recipient or "-", plan.status, plan.reason)), flush=True)
 
 
-def run_routes(store, *, dry_run=True, case_id=None, sender=None, held_case_ids=None):
+def run_routes(store, *, dry_run=True, case_id=None, sender=None, held_case_ids=None, diagnose=None):
     counts = Counter(sent=0, reconciled=0, skipped=0, review=0, awaiting=0, errors=0)
     held_case_ids = set(held_case_ids or ())
     plans = store.plans()
@@ -195,8 +203,12 @@ def run_routes(store, *, dry_run=True, case_id=None, sender=None, held_case_ids=
             else:
                 record.update({"Delivery Status": "Needs review", "Reason": "No confirmed Sent match; delivery remains uncertain. Do not resend."})
             store.write(record)
-        except Exception:
+        except Exception as error:
             counts["errors"] += 1
+            if diagnose:
+                diagnose("routing", "Error", record.get("Case ID"), error=error)
+            if isinstance(error, SheetsRequestError) and error.status == 429:
+                return counts
             # Preserve the attempted-send marker even if reconciliation/write fails.
             print("Delivery reconciliation failed; prior send remains blocked for review.", file=sys.stderr)
             if store.store.pending.exists():
@@ -210,16 +222,22 @@ def run_routes(store, *, dry_run=True, case_id=None, sender=None, held_case_ids=
     for plan in store.plans():
         if plan.case_id in held_case_ids:
             counts["held"] += 1
+            if diagnose:
+                diagnose("routing", "Held", plan.case_id, reason="Classification or resolution drafting failed; assignment held until retry.")
             continue
         if case_id and plan.case_id != case_id:
             continue
         show(plan)
         if plan.status != "Ready":
-            counts[{"Routed": "skipped", "Awaiting classification": "awaiting"}.get(plan.status, "review")] += 1
+            counts[{"Routed": "skipped", "Awaiting classification": "awaiting", "Awaiting resolution plan": "awaiting_draft"}.get(plan.status, "review")] += 1
+            if diagnose and plan.status != "Routed":
+                # Policy reasons are fixed application text, never case content.
+                diagnose("routing", plan.status, plan.case_id, reason=safe_reason(ProcessingError(plan.reason)))
             continue
         history = store.assignments()
         current = next((row for row in history if row.get("Notification ID") == plan.notification_id), None)
         record = current or intended_record(plan, any(row.get("Case ID") == plan.case_id and row.get("Delivery Status") == "Routed" for row in history))
+        record[PLAN] = plan.resolution_plan  # Freeze the proposal before the first send attempt.
         try:
             if current is None:
                 store.write(record)  # No send until the intended assignment is confirmed saved.
@@ -229,6 +247,9 @@ def run_routes(store, *, dry_run=True, case_id=None, sender=None, held_case_ids=
             try:
                 sent_id, sent_time = sender.send(record)
             except Exception:
+                counts["errors"] += 1
+                if diagnose:
+                    diagnose("routing", "Error", plan.case_id, reason="Gmail send outcome uncertain; reconcile Sent before any further action. No automatic resend.")
                 record["Delivery Status"] = "Needs review"
                 record["Reason"] = "Gmail send outcome uncertain; reconcile Sent before any further action."
                 store.write(record)
@@ -240,8 +261,10 @@ def run_routes(store, *, dry_run=True, case_id=None, sender=None, held_case_ids=
             store.write(record)
             counts["sent"] += 1
             print(f"{plan.case_id} | Routed | Gmail confirmed the assignment.", flush=True)
-        except Exception:
+        except Exception as error:
             counts["errors"] += 1
+            if diagnose:
+                diagnose("routing", "Error", plan.case_id, error=error)
             print(f"{plan.case_id} | Write failed or uncertain; stopping. Preserve recovery state and rerun.", file=sys.stderr)
             break
     print("Routing: " + " | ".join(f"{key}: {counts[key]}" for key in ("sent", "reconciled", "skipped", "review", "awaiting", "errors")), flush=True)

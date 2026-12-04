@@ -5,6 +5,7 @@ Do not structurally edit managed tabs or use another Mac while a save is pending
 """
 
 from contextlib import contextmanager
+from copy import deepcopy
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -14,6 +15,7 @@ from pathlib import Path
 import uuid
 
 from complaint_router.intake import ProcessingError
+from complaint_router.sheets_requests import execute
 
 LOG = "Email Log"
 CASES = "Complaint Summary"
@@ -60,21 +62,93 @@ class SheetsStore:
         key = hashlib.sha256(spreadsheet_id.encode()).hexdigest()
         self.directory = Path(state_root) / key
         self.pending = self.directory / "pending.json"
+        self._read_cache = None
+
+    @contextmanager
+    def read_session(self):
+        """One writer/cycle only. Do not reuse cached state across polls."""
+        previous = self._read_cache
+        self._read_cache = {"properties": None, "rows": {}}
+        try:
+            yield
+        finally:
+            self._read_cache = previous
+
+    def invalidate_reads(self):
+        if self._read_cache is not None:
+            self._read_cache = {"properties": None, "rows": {}}
 
     def metadata(self):
-        result = self.api.get(spreadsheetId=self.id,
-                              fields="sheets(properties(sheetId,title,gridProperties))").execute()
-        return {sheet["properties"]["title"]: sheet["properties"] for sheet in result["sheets"]}
+        if self._read_cache is not None and self._read_cache["properties"] is not None:
+            return deepcopy(self._read_cache["properties"])
+        result = execute(self.api.get(spreadsheetId=self.id,
+                         fields="sheets(properties(sheetId,title,gridProperties))"), "spreadsheets.get")
+        properties = {sheet["properties"]["title"]: sheet["properties"] for sheet in result["sheets"]}
+        if self._read_cache is not None:
+            self._read_cache["properties"] = deepcopy(properties)
+        return properties
+
+    @staticmethod
+    def _range(title, properties):
+        end = column_name(properties["gridProperties"]["columnCount"])
+        escaped = title.replace("'", "''")
+        return f"'{escaped}'!A1:{end}{properties['gridProperties']['rowCount']}"
 
     def rows(self, title, properties):
-        end = column_name(properties["gridProperties"]["columnCount"])
-        return self.api.values().get(
-            spreadsheetId=self.id, range=f"'{title}'!A1:{end}{properties['gridProperties']['rowCount']}",
-            valueRenderOption="FORMULA",
-        ).execute().get("values", [])
+        if self._read_cache is not None:
+            if title not in self._read_cache["rows"]:
+                metadata = self.metadata()
+                managed = {"email log", "complaint summary", "team directory", "assignments"}
+                titles = [name for name in metadata if name == title or " ".join(name.split()).casefold() in managed]
+                result = execute(self.api.values().batchGet(
+                    spreadsheetId=self.id, ranges=[self._range(name, metadata[name]) for name in titles],
+                    valueRenderOption="FORMULA"), "spreadsheets.values.batchGet")
+                ranges = result.get("valueRanges", [])
+                if len(ranges) != len(titles):
+                    raise ProcessingError("Sheets batch read returned incomplete tracking data; retry required.")
+                self._read_cache["rows"].update({name: item.get("values", []) for name, item in zip(titles, ranges)})
+            return deepcopy(self._read_cache["rows"][title])
+        return execute(self.api.values().get(
+            spreadsheetId=self.id, range=self._range(title, properties),
+            valueRenderOption="FORMULA"), "spreadsheets.values.get").get("values", [])
 
     def batch(self, requests):
-        self.api.batchUpdate(spreadsheetId=self.id, body={"requests": requests}).execute()
+        try:
+            execute(self.api.batchUpdate(spreadsheetId=self.id, body={"requests": requests}), "spreadsheets.batchUpdate")
+        except BaseException:
+            self.invalidate_reads()  # Outcome may be uncertain; journal remains authoritative.
+            raise
+        self._update_reads(requests)
+
+    def _update_reads(self, requests):
+        """Reflect confirmed fixed-cell writes without rereading every tab."""
+        if self._read_cache is None or self._read_cache["properties"] is None:
+            return
+        for request in requests:
+            if "updateCells" in request:
+                edit = request["updateCells"]
+                start = edit["start"]
+                title = next((name for name, prop in self._read_cache["properties"].items()
+                              if prop["sheetId"] == start["sheetId"]), None)
+                rows = self._read_cache["rows"].get(title)
+                if rows is None:
+                    continue
+                for offset, entry in enumerate(edit["rows"]):
+                    index = start.get("rowIndex", 0) + offset
+                    while len(rows) <= index:
+                        rows.append([])
+                    column = start.get("columnIndex", 0)
+                    values = [cell["userEnteredValue"]["stringValue"] for cell in entry["values"]]
+                    rows[index] += [""] * max(0, column + len(values) - len(rows[index]))
+                    rows[index][column:column + len(values)] = values
+            elif "updateSheetProperties" in request:
+                changed = request["updateSheetProperties"]["properties"]
+                for prop in self._read_cache["properties"].values():
+                    if prop["sheetId"] == changed["sheetId"]:
+                        prop["gridProperties"].update(changed.get("gridProperties", {}))
+            else:
+                self.invalidate_reads()  # New tabs or other structural changes.
+                return
 
     def init(self):
         properties = self.metadata()
@@ -96,7 +170,9 @@ class SheetsStore:
         if requests:
             self.batch(requests)
 
-    def snapshot(self):
+    def snapshot(self, *, refresh=False):
+        if refresh:
+            self.invalidate_reads()
         properties = self.metadata()
         data = {}
         for title, headers in HEADERS.items():
