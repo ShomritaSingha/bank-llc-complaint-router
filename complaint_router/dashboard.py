@@ -292,7 +292,23 @@ def load_dashboard():
     from complaint_router.sheets_auth import connect, spreadsheet_id
 
     try:
+        import os
+
         workbook = spreadsheet_id()
+        account_json = os.environ.get("DASHBOARD_SERVICE_ACCOUNT_JSON")
+        if account_json:
+            from google.oauth2.service_account import Credentials
+            from googleapiclient.discovery import build
+
+            try:
+                credentials = Credentials.from_service_account_info(
+                    json.loads(account_json),
+                    scopes=["https://www.googleapis.com/auth/spreadsheets.readonly"],
+                )
+            except (ValueError, KeyError, TypeError):
+                raise DashboardReadError("Invalid dashboard service account JSON in hosting secrets.") from None
+            service = build("sheets", "v4", credentials=credentials, cache_discovery=False)
+            return read_dashboard(service, workbook)
         # Reuse read capability without OAuth prompts, token writes or writer locks.
         return read_dashboard(connect(persist_token=False, allow_authorization=False), workbook)
     except SetupError as error:
