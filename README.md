@@ -587,11 +587,15 @@ team. Enter your teammates' actual addresses **only in the workbook**:
 | Personal loan | Loan Servicing | Enter the responsible teammate's address locally |
 | Deposit account | Banking Services | Enter the responsible teammate's address locally |
 
-Optional **Product** and/or **Dept** columns are allowed. If nonempty, Product
-must agree with the product in the table above and Dept must agree with Team.
-Team matching ignores capitalization and extra spaces. Each Email cell must
+The directory tab title and headers ignore capitalization and extra spaces
+(for example, `Team directory` and lowercase `product` are accepted). Optional
+**Product** and/or **Dept** columns are informational; labels such as `loan` or
+`banking general` do not need to match Agent 2's product vocabulary. **Team** is
+the only directory lookup key. Team values also ignore capitalization and extra
+spaces. Each Email cell must
 contain one bare address; display names, multiple addresses, missing/invalid
-addresses, duplicate team rows, and conflicting directory values require review.
+addresses and duplicate team rows require review. Missing/ambiguous directory
+tabs or required headers produce an explicit setup error instead of an empty lookup.
 Addresses are never taken from the customer/sender, Groq output, or `.env`.
 Do not commit directory exports or teammates' real addresses.
 

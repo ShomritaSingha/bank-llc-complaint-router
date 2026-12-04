@@ -6,7 +6,7 @@ import sys
 
 from complaint_router.gmail_sender import GmailSender, outbound_id
 from complaint_router.intake import ProcessingError, display_text
-from complaint_router.routing_policy import resolve, message_ids
+from complaint_router.routing_policy import resolve, message_ids, normalized
 from complaint_router.sheets_store import CASES, SheetsStore, cells, workbook_lock
 
 DIRECTORY = "Team Directory"
@@ -47,6 +47,25 @@ class RoutingStore:
             raise ProcessingError("Assignments has duplicate notification IDs; review it before sending.")
         return records
 
+    def directory_records(self):
+        properties = self.store.metadata()
+        matches = [title for title in properties if normalized(title) == normalized(DIRECTORY)]
+        if len(matches) != 1:
+            detail = "missing" if not matches else "ambiguous"
+            raise ProcessingError(f"Team Directory tab is {detail} in the configured workbook; "
+                                  "exactly one tab must match ignoring capitalization and surrounding spaces.")
+        _, rows = self.table(matches[0])  # Use the actual tab title in the API range.
+        if not rows:
+            raise ProcessingError("Team Directory is empty; add Team and Email headers and the team rows.")
+        keys = [normalized(name) for name in rows[0]]
+        if len(keys) != len(set(keys)):
+            raise ProcessingError("Team Directory has ambiguous headers after ignoring capitalization/spaces.")
+        if not {"team", "email"}.issubset(keys):
+            raise ProcessingError("Team Directory is missing required Team or Email headers.")
+        canonical = {"team": "Team", "email": "Email", "product": "Product", "dept": "Dept"}
+        headers = [canonical.get(key, original) for key, original in zip(keys, rows[0])]
+        return [dict(zip(headers, row)) for row in rows[1:] if any(row)]
+
     def plans(self):
         cases = self.records(CASES)
         if not cases and CASES not in self.store.metadata():
@@ -54,7 +73,7 @@ class RoutingStore:
         ids = [row.get("Case ID") for row in cases]
         if len(ids) != len(set(ids)):
             raise ProcessingError("Complaint Summary has duplicate case IDs; review it before routing.")
-        directory = self.records(DIRECTORY)
+        directory = self.directory_records()
         history = self.assignments()
         result = []
         for case in cases:

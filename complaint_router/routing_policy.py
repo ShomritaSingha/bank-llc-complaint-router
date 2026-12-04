@@ -74,10 +74,8 @@ def resolve(case, directory, workbook):
         item.reason = "Team Directory has no unique matching team row."
         return item
     row = matches[0]
-    if ((row.get("Product") and normalized(row["Product"]) != normalized(item.product)) or
-            (row.get("Dept") and normalized(row["Dept"]) != normalized(item.team))):
-        item.reason = "Team Directory product/department conflicts with the mapped team."
-        return item
+    # Team is the directory lookup key. Optional Product/Dept columns are
+    # annotations, not a second classification vocabulary or recipient source.
     recipient = row.get("Email", "")
     if not valid_email(recipient):
         item.reason = "Team Directory must contain one valid bare email address."

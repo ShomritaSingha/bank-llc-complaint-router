@@ -99,9 +99,13 @@ class PolicyTests(unittest.TestCase):
                 plan = resolve(case(), [{"Team": "Card Services", "Email": email}], "fictional")
                 self.assertEqual(plan.status, "Needs review")
                 self.assertEqual(plan.recipient, "")
-        for directory in ([], DIRECTORY + [DIRECTORY[0]], [{**DIRECTORY[0], "Product": "Personal loan"}],
-                          [{**DIRECTORY[0], "Dept": "Loan Servicing"}]):
+        for directory in ([], DIRECTORY + [DIRECTORY[0]]):
             self.assertEqual(resolve(case(), directory, "fictional").status, "Needs review")
+
+    def test_optional_directory_annotations_do_not_override_team_lookup(self):
+        for row, product, annotation in zip(DIRECTORY, TEAMS, ("credit card", "loan", "banking general")):
+            plan = resolve(case(product=product), [{**row, "Product": annotation, "Dept": "Local notes"}], "fictional")
+            self.assertEqual((plan.status, plan.recipient), ("Ready", row["Email"]))
 
     def test_unclassified_unknown_and_conflicting_case_department(self):
         self.assertEqual(resolve({"Case ID": "CASE-1"}, DIRECTORY, "fictional").status, "Awaiting classification")
@@ -331,6 +335,40 @@ class RoutingTests(unittest.TestCase):
             self.run_routes(dry_run=False, case_id="CASE-1")
         self.assertEqual(self.gmail.attempts, 0)
         self.assertTrue(self.store.store.pending.exists())
+
+    def test_actual_directory_title_case_and_lowercase_product_header(self):
+        tab = self.api.tabs.pop("Team Directory")
+        tab["properties"]["title"] = "Team directory"
+        tab["rows"][0].append("product")
+        for row, annotation in zip(tab["rows"][1:], ("credit card", "loan", "banking general")):
+            row.append(annotation)
+        self.api.tabs["Team directory"] = tab
+        plans = self.store.plans()
+        self.assertEqual([plan.status for plan in plans], ["Ready"] * 3)
+        self.assertEqual([plan.recipient for plan in plans], [row["Email"] for row in DIRECTORY])
+        self.assertEqual(self.api.writes, [])
+
+    def test_directory_headers_are_case_and_space_insensitive(self):
+        self.api.tabs["Team Directory"]["rows"][0] = [" team ", "EMAIL"]
+        self.assertTrue(all(plan.status == "Ready" for plan in self.store.plans()))
+
+    def test_missing_or_ambiguous_directory_tab_is_explicit(self):
+        tab = self.api.tabs.pop("Team Directory")
+        with self.assertRaisesRegex(ProcessingError, "tab is missing"):
+            self.store.plans()
+        self.api.tabs["Team Directory"] = tab
+        self.api.tabs["Team directory"] = deepcopy(tab)
+        self.api.tabs["Team directory"]["properties"]["title"] = "Team directory"
+        with self.assertRaisesRegex(ProcessingError, "tab is ambiguous"):
+            self.store.plans()
+
+    def test_missing_or_ambiguous_directory_headers_are_explicit(self):
+        self.api.tabs["Team Directory"]["rows"][0] = ["Team", "Address"]
+        with self.assertRaisesRegex(ProcessingError, "missing required"):
+            self.store.plans()
+        self.api.tabs["Team Directory"]["rows"][0] = ["Team", "team"]
+        with self.assertRaisesRegex(ProcessingError, "ambiguous headers"):
+            self.store.plans()
 
 
 class AuthorizationTests(unittest.TestCase):
