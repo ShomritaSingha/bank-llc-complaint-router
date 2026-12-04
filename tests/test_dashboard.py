@@ -1,0 +1,207 @@
+"""Read-only dashboard counts, saved-evidence status, and UI refresh tests."""
+
+from copy import deepcopy
+from pathlib import Path
+import unittest
+from unittest.mock import Mock, patch
+
+from complaint_router.dashboard import (
+    AWAITING, PENDING, REVIEW, ROUTED, UNCERTAIN, DashboardReadError,
+    build_dashboard, filter_cases, load_dashboard, read_dashboard, redact_addresses,
+)
+from test_sheets import FakeSheets
+
+
+def email(message_id="original", case_id="CASE-1", decision="NEW_COMPLAINT", received="2026-12-01T10:00:00Z"):
+    return {"Gmail Message ID": message_id, "Thread ID": "fictional-thread", "Received Time": received,
+            "Subject": "Fictional payment report", "Intake Decision": decision, "Linked Case ID": case_id,
+            "Original Message": "Fictional full body must not reach the dashboard.", "Sender": "customer@example.invalid"}
+
+
+def case(case_id="CASE-1", ids='["original"]'):
+    return {"Case ID": case_id, "Product": "Credit card", "Issue Type": "Payment not posted",
+            "Agent 2 Summary": "The customer reports an unposted card payment.", "Classified Message IDs": ids,
+            "Evidence": "unposted card payment", "Evidence Message ID": "original",
+            "Last Activity": "2026-12-01T10:00:00Z"}
+
+
+def assignment(ids='["original"]', status="Routed", sent_id="fictional-sent-1", **extra):
+    return {"Case ID": "CASE-1", "Classified Message IDs": ids, "Team": "Card Services", "Delivery Status": status,
+            "Gmail Sent-Message ID": sent_id, "Sent Time": "2026-12-01T10:01:00Z", "Reason": "Fictional saved reason.",
+            "Recipient": "teammate@example.invalid", **extra}
+
+
+def fixtures():
+    return [email()], [case()], [assignment()]
+
+
+class ProjectionTests(unittest.TestCase):
+    def test_new_complaint_awaits_classification(self):
+        data = build_dashboard([email()], [{"Case ID": "CASE-1"}], [])
+        self.assertEqual(data.cases[0]["Status"], AWAITING)
+        self.assertEqual(data.metrics["Emails logged"], 1)
+        self.assertEqual(data.metrics["Unique cases"], 1)
+        self.assertEqual(data.metrics["Cases with confirmed assignment"], 0)
+        self.assertEqual(data.team_counts, {"Card Services": 0, "Loan Servicing": 0, "Banking Services": 0})
+
+    def test_classified_unsent_is_pending(self):
+        data = build_dashboard([email()], [case()], [])
+        self.assertEqual(data.cases[0]["Status"], PENDING)
+
+    def test_confirmed_assignment_is_routed(self):
+        data = build_dashboard(*fixtures())
+        self.assertEqual(data.cases[0]["Status"], ROUTED)
+        self.assertEqual(data.metrics["Cases with confirmed assignment"], 1)
+        self.assertEqual(data.team_counts["Card Services"], 1)
+        self.assertEqual(data.team_counts["Loan Servicing"], 0)
+
+    def test_followup_keeps_old_delivery_but_current_version_awaits_classification(self):
+        logs, summaries, history = fixtures()
+        logs.append(email("receipt", decision="FOLLOW_UP", received="2026-12-02T11:00:00Z"))
+        data = build_dashboard(logs, summaries, history)
+        self.assertEqual(data.cases[0]["Status"], AWAITING)
+        self.assertEqual(data.metrics["Follow-ups"], 1)
+        self.assertEqual(data.metrics["Cases with confirmed assignment"], 1)
+        self.assertEqual(len(data.cases[0]["emails"]), 2)
+        self.assertEqual(len(data.cases[0]["assignments"]), 1)
+        self.assertEqual(data.cases[0]["Latest activity"], "2026-12-02T11:00:00+00:00")
+
+    def test_classified_followup_pending_then_update_does_not_double_count(self):
+        logs, summaries, history = fixtures()
+        logs.append(email("receipt", decision="FOLLOW_UP", received="2026-12-02T11:00:00Z"))
+        summaries[0]["Classified Message IDs"] = '["receipt", "original"]'
+        self.assertEqual(build_dashboard(logs, summaries, history).cases[0]["Status"], PENDING)
+        history.append(assignment('["original", "receipt"]', sent_id="fictional-sent-2", **{"Sent Time": "2026-12-02T11:01:00Z"}))
+        data = build_dashboard(logs, summaries, history)
+        self.assertEqual(data.cases[0]["Status"], ROUTED)
+        self.assertEqual(data.metrics["Cases with confirmed assignment"], 1)
+        self.assertEqual(data.team_counts["Card Services"], 1)
+
+    def test_missing_sent_id_is_not_confirmed(self):
+        data = build_dashboard([email()], [case()], [assignment(sent_id="")])
+        self.assertEqual(data.metrics["Cases with confirmed assignment"], 0)
+        self.assertEqual(data.cases[0]["Status"], REVIEW)
+
+    def test_recorded_uncertainty_and_reason_are_displayed(self):
+        for status, expected in (("Sending", UNCERTAIN), ("Needs review", REVIEW)):
+            data = build_dashboard([email()], [case()], [assignment(status=status, sent_id="", Reason="Sent lookup remains uncertain.")])
+            self.assertEqual(data.cases[0]["Status"], expected)
+            self.assertEqual(data.cases[0]["Reason"], "Sent lookup remains uncertain.")
+
+    def test_exact_case_ids_not_sender_or_thread(self):
+        logs = [email(), email("other-message", "CASE-2")]
+        data = build_dashboard(logs, [case(), case("CASE-2", '["other-message"]')], [assignment()])
+        self.assertEqual([row["Status"] for row in data.cases], [ROUTED, PENDING])
+        self.assertEqual([len(row["emails"]) for row in data.cases], [1, 1])
+
+    def test_filters_team_status_case_id(self):
+        data = build_dashboard(*fixtures())
+        self.assertEqual(len(filter_cases(data.cases, "Card Services", ROUTED, "case-1")), 1)
+        self.assertEqual(filter_cases(data.cases, "Loan Servicing"), [])
+
+    def test_empty_initialized_data_is_success_not_a_read_error(self):
+        data = build_dashboard([], [], [])
+        self.assertEqual(sum(data.metrics.values()), 0)
+        self.assertEqual(data.last_activity, "")
+
+    def test_cross_case_or_unknown_classified_ids_require_review(self):
+        for ids in ('["not-linked"]', 'bad-json'):
+            self.assertEqual(build_dashboard([email()], [case(ids=ids)], []).cases[0]["Status"], REVIEW)
+
+    def test_personal_addresses_redacted(self):
+        self.assertEqual(redact_addresses("Contact customer@example.invalid about this report."),
+                         "Contact [address hidden] about this report.")
+
+
+def fake_workbook():
+    api = FakeSheets()
+    for number, (title, records) in enumerate(zip((" email LOG ", "Complaint Summary", "Assignments"), fixtures()), 1):
+        headers = list(records[0])
+        api.tabs[title] = {"properties": {"title": title, "sheetId": number,
+            "gridProperties": {"rowCount": 1000, "columnCount": 26}},
+            "rows": [headers, *[[record.get(header, "") for header in headers] for record in records]]}
+    return api
+
+
+class ReadOnlyTests(unittest.TestCase):
+    def test_refresh_reads_only_and_discards_body_and_personal_columns(self):
+        api = fake_workbook()
+        before = deepcopy(api.tabs)
+        with patch("groq.Groq", side_effect=AssertionError("dashboard must not initialize Groq")), \
+             patch("complaint_router.gmail_sender.connect", side_effect=AssertionError("no Gmail authorization")), \
+             patch("complaint_router.worker.worker_command", side_effect=AssertionError("no worker")), \
+             patch("complaint_router.sheets_store.SheetsStore.recover", side_effect=AssertionError("no recovery writes")):
+            first = read_dashboard(api, "fictional-dashboard-workbook")
+            second = read_dashboard(api, "fictional-dashboard-workbook")
+        self.assertEqual(first.metrics, second.metrics)
+        self.assertEqual(api.tabs, before)
+        self.assertEqual(api.writes, [])
+        self.assertNotIn("Original Message", first.cases[0]["emails"][0])
+        self.assertNotIn("Sender", first.cases[0]["emails"][0])
+        self.assertNotIn("Recipient", first.cases[0]["assignments"][0])
+
+    def test_existing_read_authorization_never_persists_or_prompts(self):
+        with patch("complaint_router.sheets_auth.spreadsheet_id", return_value="fictional-workbook"), \
+             patch("complaint_router.sheets_auth.connect", return_value=fake_workbook()) as connect:
+            load_dashboard()
+        connect.assert_called_once_with(persist_token=False, allow_authorization=False)
+
+    def test_missing_assignments_is_empty_history_without_creating_tab(self):
+        api = fake_workbook()
+        del api.tabs["Assignments"]
+        data = read_dashboard(api, "fictional-workbook")
+        self.assertTrue(data.missing_assignments)
+        self.assertEqual(data.cases[0]["Status"], PENDING)
+        self.assertEqual(api.writes, [])
+
+    def test_read_error_and_missing_schema_do_not_return_zero_metrics(self):
+        api = Mock()
+        api.spreadsheets.return_value.get.side_effect = OSError("fictional API failure")
+        with self.assertRaises(OSError):
+            read_dashboard(api, "fictional-workbook")
+        with self.assertRaises(DashboardReadError):
+            read_dashboard(FakeSheets(), "fictional-uninitialized-workbook")
+
+    def test_duplicate_case_ids_are_data_error(self):
+        with self.assertRaises(DashboardReadError):
+            build_dashboard([email()], [case(), case()], [])
+
+    def test_app_refresh_and_filter_have_no_effects_and_keep_last_good_data(self):
+        from streamlit.testing.v1 import AppTest
+
+        api = fake_workbook()
+        loader = Mock(side_effect=lambda: read_dashboard(api, "fictional-dashboard-workbook"))
+        with patch("complaint_router.dashboard.load_dashboard", loader), \
+             patch("complaint_router.gmail_sender.connect", side_effect=AssertionError("no send auth")), \
+             patch("groq.Groq", side_effect=AssertionError("no Groq")):
+            app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py")).run(timeout=20)
+            self.assertFalse(app.exception)
+            self.assertEqual(len(app.metric), 7)
+            self.assertNotIn("Running", " ".join(element.value for element in app.caption))
+            app.selectbox[0].select("Loan Servicing").run()
+            self.assertFalse(app.exception)
+            self.assertEqual(loader.call_count, 1)
+            app.selectbox[0].select("All teams").run()
+            app.button[0].click().run()
+            self.assertEqual(loader.call_count, 2)
+            app.session_state["dashboard_last_attempt"] = -1000
+            app.run()
+            self.assertEqual(loader.call_count, 3)
+            prior = app.session_state["dashboard_data"].refreshed_at
+            loader.side_effect = OSError("fictional private API response")
+            app.button[0].click().run()
+            self.assertTrue(app.error)
+            self.assertEqual(app.session_state["dashboard_data"].refreshed_at, prior)
+            self.assertNotIn("fictional private API response", app.error[0].value)
+            self.assertTrue(app.warning)
+        self.assertEqual(api.writes, [])
+
+    def test_app_initial_read_failure_does_not_show_zero_metrics(self):
+        from streamlit.testing.v1 import AppTest
+
+        with patch("complaint_router.dashboard.load_dashboard", side_effect=OSError("fictional unavailable Sheets")):
+            app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py")).run(timeout=20)
+        self.assertFalse(app.exception)
+        self.assertTrue(app.error)
+        self.assertEqual(len(app.metric), 0)
+        self.assertNotIn("fictional unavailable Sheets", app.error[0].value)

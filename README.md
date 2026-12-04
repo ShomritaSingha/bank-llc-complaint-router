@@ -15,8 +15,8 @@ demo. It creates temporary cases in memory and links identifiable follow-ups.
 Step 3B adds persistent case tracking in an existing Google Sheets workbook.
 Agent 2 classifies saved cases with supporting evidence. Team routing uses fixed
 Python rules. An optional polling worker runs intake, classification, and team
-assignment delivery in order. Customer acknowledgments and a dashboard remain
-for later steps. Keep all demos fictional
+assignment delivery in order. A local read-only Streamlit dashboard displays
+the saved workbook. Customer acknowledgments remain for later steps. Keep all demos fictional
 and real complaint data out of this public repository.
 
 ## macOS setup
@@ -446,8 +446,8 @@ The existing inbox, preview, and demo tests are included.
 These checks use fake Sheets and Groq services. No live workbook write is
 claimed by the test suite. After your local Sheets consent, run init and save,
 inspect both tabs, then rerun save to verify the printed skip count against your
-actual demo workbook. Acknowledgment emails, routing, and a dashboard remain
-outside this milestone.
+actual demo workbook. Acknowledgment emails, routing, and a dashboard are
+outside Step 3B and are handled separately.
 
 ## Agent 2: classify saved cases
 
@@ -722,7 +722,8 @@ do not reset markers or delete rows to force another attempt. Review Gmail Sent
 and the record locally. The existing one-writer-per-workbook rule applies:
 use one Mac/writer and do not sort or structurally edit managed rows during
 sending/recovery. The standalone routing command does not start a polling loop;
-the optional worker described below runs the pipeline. No dashboard is added.
+the optional worker described below runs the pipeline. The local dashboard is
+separate and does not run that pipeline.
 
 ### Verification
 
@@ -840,7 +841,115 @@ python -m pip check
 ```
 
 All standalone inbox, preview, demo, intake, classification, and routing commands
-remain available. The dashboard is the next milestone.
+remain available. The read-only dashboard below can run alongside the worker.
+
+## Local read-only Streamlit dashboard
+
+`app.py` displays your existing real workbook from
+`GOOGLE_SHEETS_SPREADSHEET_ID` in `.env`. It reuses the existing Sheets token.
+Opening the app, filtering, selecting a case, automatic refresh, and manual
+refresh **never run agents, call Groq, write to Sheets, recover writes, or send
+email**. The app never authorizes Gmail sending or opens Google OAuth. It has
+no worker/start/send buttons.
+
+Install the dependency and launch from the repository root:
+
+```sh
+cd /Users/shomritasingha/Documents/bank-llc-complaint-router
+source .venv/bin/activate
+python -m pip install -e .
+python -m streamlit run app.py
+```
+
+Open **http://127.0.0.1:8501** in your browser. The repository's
+`.streamlit/config.toml` binds the server to loopback and disables usage
+telemetry. This milestone does not publish or deploy anything. Press Ctrl+C in
+the dashboard terminal to stop it; this does not stop a separately running worker.
+If port 8501 is occupied, append `--server.port 8502` to the launch command and
+use that local port instead.
+
+The dashboard uses `persist_token=False, allow_authorization=False`: it may
+refresh an existing Sheets token in memory but never writes it to disk. If
+Sheets authorization or setup is missing, the app shows an error; perform the
+existing Google setup in a separate terminal before reopening/refreshing. Do not
+delete or replace working credentials. `.env`, all tokens, and workbook data
+remain local and uncommitted.
+
+### Ten-minute demo flow
+
+1. **Overview:** show emails logged, unique permanent cases, follow-ups, and
+   unique cases with at least one confirmed team assignment. Team metrics always
+   include Card Services, Loan Servicing, and Banking Services, even at zero.
+2. **Team queue:** filter by team and routing status or search an exact/partial
+   case ID. Each case appears once with product, issue, saved summary, mapped
+   team, latest activity, current status, and the reason.
+3. **Case detail:** choose a case in the dropdown. Show the Agent 2 summary,
+   supporting quote and source Gmail ID, linked email subjects/timestamps/intake
+   decisions, and assignment history. The linked-email count makes it clear that
+   multiple emails can belong to one permanent case ID.
+4. If a separate worker saves a follow-up, watch the next data refresh update the
+   queue. An earlier delivery remains visible in history while the current case
+   waits for classification or routing. The dashboard itself never advances it.
+
+Full email bodies, sender addresses, and assignment recipient columns are not
+included in the dashboard projection. Visible summaries, subjects, evidence,
+and reasons also mask email-address text. The overview exposes aggregate counts;
+it does not show personal addresses. Case details display only the requested
+saved evidence and metadata, not full email bodies.
+
+### How saved statuses and counts are derived
+
+The reader locates `Email Log`, `Complaint Summary`, and `Assignments` by the same
+case/space normalization used for the directory lookup, then reads their actual
+headers. Joins use exact permanent case IDs and Gmail message IDs; sender or
+thread similarity never merges cases. Missing/ambiguous tabs or required headers
+are explicit data/setup errors. An absent Assignments tab is allowed before the
+first delivery, without creating it.
+
+| Queue status | Saved evidence |
+| --- | --- |
+| Awaiting classification | A linked NEW_COMPLAINT/FOLLOW_UP ID is absent from the saved classified ID set, or classification fields have not been saved |
+| Pending routing | All eligible linked IDs are classified, but no matching latest-version delivery is confirmed |
+| Routed | A matching latest-version assignment has status Routed, a Gmail sent-message ID, and the mapped team; any recorded template fields must agree |
+| Delivery uncertain | A saved Sending/Delivery uncertain attempt is unresolved; its saved reason is shown |
+| Needs review | A saved review reason, invalid confirmation, unknown product, conflicting department, or inconsistent case evidence requires attention |
+
+Assignment updates are counted by unique case ID, not notification rows. The
+overview's confirmed-assignment count includes a case with an earlier successful
+delivery even while a follow-up is pending. Team counts use that case's **latest
+confirmed team**, so each case contributes once. Current-version queue status
+can therefore be Pending routing or Awaiting classification while an earlier
+delivery still contributes to the confirmed-delivery metrics. History preserves
+all attempts and updates.
+
+The main view is a [Streamlit fragment](https://docs.streamlit.io/develop/api-reference/execution-flow/st.fragment)
+that refreshes approximately every 15 seconds while the browser session is active.
+**Refresh** reads immediately. Filter/selection interactions reuse the current
+snapshot until the next refresh is due. The app shows the **last successful
+data refresh** separately from **Last recorded activity**, derived from saved
+received/activity/sent timestamps (displayed as ISO timestamps with UTC offsets).
+
+The current worker persists no heartbeat or cycle-event table. The dashboard
+therefore does **not** claim it is Running; case/email activity is not a worker
+heartbeat. On a Sheets read error, an error banner appears and the last good
+snapshot remains visible with a stale-data warning. Before any successful read,
+the app shows no metrics instead of presenting a failed read as an empty workbook.
+An initialized, successfully read empty workbook correctly shows zero counts.
+
+### Dashboard verification
+
+```sh
+python -m unittest discover -s tests -v
+python -m pip check
+```
+
+Fixtures cover a new complaint, a follow-up, classification without delivery,
+confirmed delivery, update deduplication, exact-ID joins, filters, recorded
+uncertainty, and zero-count teams. Streamlit AppTest exercises filtering and
+refresh, including a failed refresh retaining the last snapshot. Tests block
+Groq/Gmail initialization, verify no Sheets writes, and ensure personal/body
+columns are discarded. A live read and local UI smoke check verified the real
+workbook without starting agents or sending email.
 
 ## Team workflow
 
