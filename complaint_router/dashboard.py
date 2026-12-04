@@ -15,6 +15,31 @@ REVIEW = "Needs review"
 UNCERTAIN = "Delivery uncertain"
 STATUSES = (AWAITING, PENDING, ROUTED, REVIEW, UNCERTAIN)
 ELIGIBLE = ("NEW_COMPLAINT", "FOLLOW_UP")
+CATEGORIES = {"Credit card": "Credit Card", "Personal loan": "Loan", "Deposit account": "Banking"}
+
+
+def complaint_category(case):
+    return CATEGORIES.get(case.get("Product"), "Unclassified" if case.get("Product") in ("", "Not classified", None) else "Unknown")
+
+
+def category_counts(cases):
+    counts = {"All": len({case["Case ID"] for case in cases})}
+    counts.update({label: len({case["Case ID"] for case in cases if complaint_category(case) == label})
+                   for label in CATEGORIES.values()})
+    return counts
+
+
+def complaint_subject(case):
+    emails = case.get("emails", [])
+    original = next((email for email in emails if email.get("Intake Decision") == "NEW_COMPLAINT"), None)
+    return (original or (emails[0] if emails else {})).get("Subject") or "(No subject)"
+
+
+def filter_complaints(cases, category="All", search=""):
+    query = search.strip().casefold()
+    return [case for case in cases if (category == "All" or complaint_category(case) == category)
+            and (not query or query in case["Case ID"].casefold()
+                 or any(query in email.get("Subject", "").casefold() for email in case.get("emails", [])))]
 
 
 class DashboardReadError(Exception):

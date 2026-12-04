@@ -877,19 +877,32 @@ remain local and uncommitted.
 
 ### Ten-minute demo flow
 
-1. **Overview:** show emails logged, unique permanent cases, follow-ups, and
-   unique cases with at least one confirmed team assignment. Team metrics always
-   include Card Services, Loan Servicing, and Banking Services, even at zero.
-2. **Team queue:** filter by team and routing status or search an exact/partial
-   case ID. Each case appears once with product, issue, saved summary, mapped
-   team, latest activity, current status, and the reason.
-3. **Case detail:** choose a case in the dropdown. Show the Agent 2 summary,
+1. **ResolveAI overview:** the forest-green header and sage background lead into
+   four clickable cards in a 2×2 desktop grid: Total complaints, Credit Card,
+   Loan, and Banking. Counts use distinct permanent case IDs across the entire
+   workbook and remain independent of filters. Cards stack on narrow screens.
+   Clicking a card synchronizes the category dropdown; Total clears the category.
+2. **Classified complaints:** use the full-width search above the category
+   dropdown to search by case ID or any linked email subject, including a receipt.
+   The three-column table shows one row per case: actual Case ID, original
+   complaint email subject, and a colored classification badge. The count below
+   shows filtered X of total Y complaints. Search and category persist across
+   automatic and manual refreshes. Unclassified/Unknown products appear in All.
+3. **Case detail:** choose a case below the table. Show the full case ID, Agent 2 summary,
    supporting quote and source Gmail ID, linked email subjects/timestamps/intake
-   decisions, and assignment history. The linked-email count makes it clear that
+   decisions, receiving team, current routing status, confirmed send time when
+   recorded, and assignment history. Banking classification and Banking Services
+   routing are separate facts: a Banking case can still be Pending routing.
+   The linked-email count makes it clear that
    multiple emails can belong to one permanent case ID.
 4. If a separate worker saves a follow-up, watch the next data refresh update the
    queue. An earlier delivery remains visible in history while the current case
    waits for classification or routing. The dashboard itself never advances it.
+
+The collapsed **Team routing overview** retains the emails/follow-ups/confirmed
+assignment metrics, all three team counts (including zero), and the team/status
+queue filters without crowding the main screen. Refresh and filtering remain
+read-only; styling uses escaped saved text, not generated content or model calls.
 
 Full email bodies, sender addresses, and assignment recipient columns are not
 included in the dashboard projection. Visible summaries, subjects, evidence,

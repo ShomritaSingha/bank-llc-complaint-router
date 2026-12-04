@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 from complaint_router.dashboard import (
     AWAITING, PENDING, REVIEW, ROUTED, UNCERTAIN, DashboardReadError,
     build_dashboard, filter_cases, load_dashboard, read_dashboard, redact_addresses,
+    category_counts, complaint_category, complaint_subject, filter_complaints,
 )
 from test_sheets import FakeSheets
 
@@ -112,6 +113,18 @@ class ProjectionTests(unittest.TestCase):
         self.assertEqual(redact_addresses("Contact customer@example.invalid about this report."),
                          "Contact [address hidden] about this report.")
 
+    def test_category_counts_distinct_ids_and_subject_search(self):
+        logs = [email(), email("receipt", decision="FOLLOW_UP", received="2026-12-02T11:00:00Z"),
+                email("loan-email", "CASE-2")]
+        logs[1]["Subject"] = "Receipt for Monday"
+        second = {**case("CASE-2", '["loan-email"]'), "Product": "Personal loan"}
+        data = build_dashboard(logs, [case(), second], [])
+        self.assertEqual(category_counts(data.cases + [data.cases[0]]), {"All": 2, "Credit Card": 1, "Loan": 1, "Banking": 0})
+        self.assertEqual(complaint_subject(data.cases[0]), "Fictional payment report")
+        self.assertEqual(complaint_category(data.cases[1]), "Loan")
+        self.assertEqual([row["Case ID"] for row in filter_complaints(data.cases, search="receipt")], ["CASE-1"])
+        self.assertEqual(filter_complaints(data.cases, "Loan", "CASE-1"), [])
+
 
 def fake_workbook():
     api = FakeSheets()
@@ -178,18 +191,18 @@ class ReadOnlyTests(unittest.TestCase):
             self.assertFalse(app.exception)
             self.assertEqual(len(app.metric), 7)
             self.assertNotIn("Running", " ".join(element.value for element in app.caption))
-            app.selectbox[0].select("Loan Servicing").run()
+            app.selectbox(key="routing_team").select("Loan Servicing").run()
             self.assertFalse(app.exception)
             self.assertEqual(loader.call_count, 1)
-            app.selectbox[0].select("All teams").run()
-            app.button[0].click().run()
+            app.selectbox(key="routing_team").select("All teams").run()
+            app.button(key="refresh").click().run()
             self.assertEqual(loader.call_count, 2)
             app.session_state["dashboard_last_attempt"] = -1000
             app.run()
             self.assertEqual(loader.call_count, 3)
             prior = app.session_state["dashboard_data"].refreshed_at
             loader.side_effect = OSError("fictional private API response")
-            app.button[0].click().run()
+            app.button(key="refresh").click().run()
             self.assertTrue(app.error)
             self.assertEqual(app.session_state["dashboard_data"].refreshed_at, prior)
             self.assertNotIn("fictional private API response", app.error[0].value)
@@ -205,3 +218,45 @@ class ReadOnlyTests(unittest.TestCase):
         self.assertTrue(app.error)
         self.assertEqual(len(app.metric), 0)
         self.assertNotIn("fictional unavailable Sheets", app.error[0].value)
+
+    def test_cards_dropdown_search_and_refresh_preserve_state_without_side_effects(self):
+        from streamlit.testing.v1 import AppTest
+
+        api = fake_workbook()
+        with patch("complaint_router.dashboard.load_dashboard", side_effect=lambda: read_dashboard(api, "fictional-workbook")), \
+             patch("groq.Groq", side_effect=AssertionError("no Groq")), \
+             patch("complaint_router.gmail_sender.connect", side_effect=AssertionError("no email")):
+            app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py")).run(timeout=20)
+            self.assertFalse(app.exception)
+            app.button(key="choose_banking").click().run()
+            self.assertEqual(app.selectbox(key="complaint_category").value, "Banking")
+            self.assertIn("Showing 0 of 1 complaints", " ".join(element.value for element in app.markdown))
+            app.button(key="choose_credit").click().run()
+            app.text_input(key="complaint_search").input("fictional payment").run()
+            app.button(key="refresh").click().run()
+            self.assertEqual(app.selectbox(key="complaint_category").value, "Credit Card")
+            self.assertEqual(app.text_input(key="complaint_search").value, "fictional payment")
+            self.assertIn("Showing 1 of 1 complaints", " ".join(element.value for element in app.markdown))
+            app.selectbox(key="selected_case").select("CASE-1").run()
+            self.assertIn("Receiving team: Card Services", " ".join(element.value for element in app.text))
+            app.button(key="choose_total").click().run()
+            self.assertEqual(app.selectbox(key="complaint_category").value, "All")
+            self.assertFalse(app.exception)
+        self.assertEqual(api.writes, [])
+
+    def test_banking_classification_is_distinct_from_pending_team_delivery(self):
+        from streamlit.testing.v1 import AppTest
+
+        api = fake_workbook()
+        rows = api.tabs['Complaint Summary']['rows']
+        rows[1][rows[0].index('Product')] = 'Deposit account'
+        del api.tabs['Assignments']
+        with patch('complaint_router.dashboard.load_dashboard', side_effect=lambda: read_dashboard(api, 'fictional-workbook')):
+            app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / 'app.py')).run(timeout=20)
+            app.button(key='choose_banking').click().run()
+            app.selectbox(key='selected_case').select('CASE-1').run()
+        self.assertFalse(app.exception)
+        details = ' '.join(element.value for element in app.text)
+        self.assertIn('Classification: Banking · Receiving team: Banking Services', details)
+        self.assertIn('Routing status: Pending routing', details)
+        self.assertEqual(api.writes, [])
