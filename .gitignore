@@ -22,9 +22,11 @@ dist/
 .env.*
 *.env
 *.env.*
+!.env.example
 .config/
 config/
 config.*
+!.streamlit/config.toml
 *.local.*
 local_settings.py
 secrets.*

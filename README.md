@@ -1,14 +1,23 @@
 # Bank LLC complaint router
 
 Our team is building a complaint-routing system for the fictional Bank LLC.
-Later milestones will read complaints from a demo Gmail inbox, track cases in
-Google Sheets, and route them to Card Services, Loan Servicing, or Banking
-Services.
+The eventual system will track demo complaints in Google Sheets and route them
+to Card Services, Loan Servicing, or Banking Services.
 
-Step 1 provides an installable Python package, a working module entry point,
-and one smoke test. Gmail, Sheets, LLMs, LangGraph, agents, workers, and a
-frontend are outside this milestone. No real complaint data belongs in this
-public repository.
+Step 1 provides the starter package. Step 2 adds a read-only Gmail inbox checker
+with desktop OAuth and an optional 15-second watch mode. It displays the connected
+account, check time, total individual inbox messages (read and unread), and the
+10 most recent messages with received times and subjects. Messages from the same
+sender or conversation remain separate. No subject or sender search is required.
+
+Step 3A adds Agent 1's intake preview, using Groq or an explicitly offline mock
+demo. It creates temporary cases in memory and links identifiable follow-ups.
+Step 3B adds persistent case tracking in an existing Google Sheets workbook.
+Agent 2 classifies saved cases with supporting evidence. Team routing uses fixed
+Python rules. An optional polling worker runs intake, classification, and team
+assignment delivery in order. A local read-only Streamlit dashboard displays
+the saved workbook. Customer acknowledgments remain for later steps. Keep all demos fictional
+and real complaint data out of this public repository.
 
 ## macOS setup
 
@@ -16,6 +25,8 @@ Install Python 3.10 or newer and Git first. Copy and paste these commands into
 Terminal:
 
 ```sh
+mkdir -p "$HOME/Documents"
+cd "$HOME/Documents"
 git clone https://github.com/ShomritaSingha/bank-llc-complaint-router.git
 cd bank-llc-complaint-router
 python3 -m venv .venv
@@ -25,14 +36,966 @@ python -m complaint_router
 python -m unittest discover -s tests -v
 ```
 
+For this existing checkout, use these commands instead of cloning again:
+
+```sh
+cd "$HOME/Documents/bank-llc-complaint-router"
+git pull --ff-only origin main
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
+python -m unittest discover -s tests -v
+```
+
 The program prints exactly:
 
 ```text
 Bank LLC complaint router is ready.
 ```
 
-The test checks the entry point's exit code, exact output (including its newline),
-and empty error output. Run `deactivate` when finished with the virtual environment.
+The credential-free tests use fictional messages and mocked Gmail/OAuth calls;
+they never sign in or read an inbox. The original smoke test also checks the
+starter's exact output and exit code. Run `deactivate` when finished.
+
+## Google setup for Step 2 (one time)
+
+Follow Google's [Python quickstart](https://developers.google.com/workspace/gmail/api/quickstart/python)
+and [OAuth consent guide](https://developers.google.com/workspace/guides/configure-oauth-consent)
+with these project-specific settings:
+
+1. Create or select a project in [Google Cloud Console](https://console.cloud.google.com/).
+2. Open **APIs & Services → Library**, find **Gmail API**, and click **Enable**.
+3. Open **Google Auth platform → Branding** and configure the app name (for example,
+   `Bank LLC Demo Inbox`), support email, and developer contact email.
+4. In **Audience**, choose **External** for a personal demo Gmail account. Keep
+   the app in **Testing** and add the exact demo Gmail address under **Test users**.
+   **Internal** is only suitable for accounts in your own Workspace organization;
+   your organization may require administrator approval.
+5. In **Data Access → Add or Remove Scopes**, add only
+   `https://www.googleapis.com/auth/gmail.readonly` and save.
+6. In **Clients → Create Client**, choose **Desktop app**, give it a name, create
+   it, and download its JSON. Use a desktop client, not a web client or service account.
+7. From the repository root, create the local directory and verify both actual
+   paths are ignored **before copying credentials or authorizing**:
+
+   ```sh
+   mkdir -p config/gmail
+   chmod 700 config/gmail
+   git check-ignore -v config/gmail/credentials.json config/gmail/token.json
+   git ls-files -- config/gmail/credentials.json config/gmail/token.json
+   ```
+
+   `check-ignore` must show a matching ignore rule for **both** paths. `ls-files`
+   must print **nothing**. Stop and fix Git tracking if either check fails.
+   The command repeats these checks before authorization and refuses unsafe paths.
+8. Save the downloaded JSON as **`config/gmail/credentials.json`**. For example,
+   replacing the quoted source path with your actual downloaded filename:
+
+   ```sh
+   cp "$HOME/Downloads/YOUR_DOWNLOADED_DESKTOP_CLIENT.json" config/gmail/credentials.json
+   chmod 600 config/gmail/credentials.json
+   git check-ignore -v config/gmail/credentials.json config/gmail/token.json
+   ```
+
+Do not paste the JSON into chat, a commit, or the README. OAuth will create
+`config/gmail/token.json` locally with owner-only permissions; it is ignored too.
+The app requests only Gmail read-only access and never changes read status,
+labels, or messages, and never sends mail.
+
+## Run Step 2 on macOS
+
+Run from the repository root, with the virtual environment activated:
+
+```sh
+source .venv/bin/activate
+python -m complaint_router check-inbox
+```
+
+The first run opens your browser and asks you to choose an account. Choose your
+**demo Gmail account**, authorize the read-only permission, and return to Terminal.
+Check the printed **Connected account** address before using the results.
+The local browser callback times out after three minutes; rerun if needed.
+Later runs reuse and refresh the local token.
+
+For the initial snapshot followed by checks every 15 seconds:
+
+```sh
+python -m complaint_router check-inbox --watch
+```
+
+Press **Ctrl+C** to stop cleanly. Every check prints a timestamped status with
+the updated inbox total. New message IDs are announced once per watch session;
+an arrival burst of more than 10 is shown in full. The initial snapshot shows
+at most 10. Restarting watch starts a new snapshot and new in-memory ID history.
+
+The total comes specifically from the INBOX label's `messagesTotal`, not a
+thread count or list estimate. Message listing uses only `labelIds=["INBOX"]`,
+with no sender, subject, unread, or complaint filters. All pages are read so
+messages cannot be missed at a page boundary. Only IDs, Gmail's `internalDate`
+received timestamp, and Subject metadata are requested; no bodies, attachments,
+or snippets are fetched. The app sorts by `internalDate` rather than assuming
+list response order. Metadata is cached in memory during watch, so subsequent
+polls fetch metadata only for previously unseen IDs. Large inboxes can therefore
+make the initial check slower; the 15-second delay starts after each check ends.
+Times display in your Mac's local timezone with a UTC offset.
+
+An empty inbox prints `Total inbox messages: 0` and `Inbox is empty.` A failed
+check prints an error and never an empty snapshot. A one-time check exits with
+status 1 on failure; watch reports failed polls and retries after 15 seconds.
+Gmail reads are not atomic: if mail changes during a check, totals and rows can
+briefly differ; an empty/nonempty inconsistency is reported as a failed check.
+
+## Troubleshooting and verification status
+
+- Missing credentials: finish the desktop OAuth setup and check the exact filename.
+- Wrong account: remove the local token, then rerun and choose the demo account:
+
+  ```sh
+  rm -f config/gmail/token.json
+  python -m complaint_router check-inbox
+  ```
+
+- Access blocked / `access_denied`: confirm the API is enabled in the same Cloud
+  project as your desktop client and the demo account is an allowed test user.
+  Complete consent for your own demo app; an organization may need admin approval.
+- Expired/revoked authorization or changed scopes: remove the token as above
+  and authorize again. Testing-mode credentials may require periodic reauthorization.
+- Network or API error: check connectivity and Google API access, then rerun.
+  Errors show their type or HTTP status without dumping credentials or OAuth responses.
+- `SSL: CERTIFICATE_VERIFY_FAILED` with python.org Python on macOS: run the
+  **Install Certificates.command** shipped in `/Applications/Python 3.x/`
+  for your installed version, then retry. Do not disable TLS verification.
+
+Automated tests do not establish a live connection. Live Gmail verification
+requires your downloaded desktop client and local browser sign-in. After signing
+in, confirm the account address and that both demo emails appear as separate rows
+(provided they are among the 10 most recent inbox messages). No local secrets or
+live inbox snapshots should be committed as evidence.
+
+## Step 3A: Agent 1 intake preview
+
+Use the existing checkout and working Gmail setup above. The published `main`
+branch includes intake, classification, routing, the worker, and the dashboard.
+From Terminal:
+
+```sh
+cd "$HOME/Documents/bank-llc-complaint-router"
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
+python -m complaint_router intake --demo
+```
+
+The offline demo is clearly labeled **MOCK**. It uses six fictional messages,
+scripted provider answers, and the same orchestration, validation, and case
+linking as the live preview. It never loads `.env`, initializes Groq, or connects
+to Gmail. Its expected results are:
+
+| Message | Decision | Temporary reference |
+| --- | --- | --- |
+| A: Monday card payment has not posted | NEW_COMPLAINT | PREVIEW-001 |
+| B: Loan installment deducted twice | NEW_COMPLAINT | PREVIEW-002 |
+| C: Receipt for Monday's card payment | FOLLOW_UP | PREVIEW-001 |
+| D: Finish setting up your Mac | UNRELATED | no case |
+| E: Customer service opening hours | GENERAL_INQUIRY | no case |
+| F: Any update? (new thread) | NEEDS_CLARIFICATION | no case |
+
+Totals: **6 examined, 2 distinct new cases, 1 follow-up, 1 unrelated, 1 general
+inquiry, 1 needing clarification, 0 processing errors**. These scripted results
+demonstrate the workflow; they do not establish how a real Groq model will decide.
+
+### Configure Groq locally
+
+The dependencies include the official `groq` SDK and `python-dotenv`. Verify the
+local secret paths are ignored and untracked before adding a key:
+
+```sh
+git check-ignore -v .env config/gmail/credentials.json config/gmail/token.json
+git ls-files -- .env config/gmail/credentials.json config/gmail/token.json
+```
+
+The first command must show ignore rules for all three paths; the second must
+print nothing. Only the empty template `.env.example` is committed.
+
+Create `.env` only if it does not already exist. This command preserves an
+existing file and uses a no-clobber write with private permissions for a new one:
+
+```sh
+if [ ! -e .env ]; then
+  (umask 077; set -C; cat .env.example > .env)
+fi
+nano .env
+```
+
+In the local editor, set `GROQ_API_KEY` to your Groq key and keep
+`INTAKE_MODEL=openai/gpt-oss-120b` unless you intentionally select another
+compatible model. In nano, save with **Ctrl+O**, **Enter**, and exit with **Ctrl+X**.
+Never paste the key into chat, a shell command, or a Git commit. The live command
+loads the repository's `.env` before creating `Groq()`; existing shell environment
+variables take precedence. Your Gmail credentials and token stay at their Step 2
+paths, and the existing read-only authorization is reused.
+
+### Run the live preview
+
+**This command sends the selected email subjects and bodies, sender addresses,
+Gmail IDs/thread IDs, and candidate-case context for that sender to Groq. Use the
+dedicated demo inbox with fictional messages for this walkthrough.** Candidate
+cases contain only earlier messages processed in this run for the same sender.
+
+```sh
+source .venv/bin/activate
+python -m complaint_router intake --preview --limit 10
+```
+
+The default limit is 10; `--limit` must be a positive integer. The command selects
+the newest N inbox messages, including read messages, then processes that batch
+from oldest to newest. It fetches plain text when available and converts HTML-only
+messages to text; it skips attachment content and never requests attachment
+downloads. Gmail's `full` format is used for the selected messages' MIME payloads;
+unselected messages are inspected only through Step 2's metadata listing.
+
+The terminal labels **Groq (LIVE)** and the configured model, shows the connected
+account, then prints each subject, decision, temporary case reference when
+applicable, and a concise reason. Full bodies and raw prompts are not routine
+logs. The inspectable system prompt is `AGENT_1_SYSTEM_PROMPT` in
+`complaint_router/intake.py`; the email and candidate cases are supplied separately
+as JSON in a user message.
+
+Each successfully processed message uses one model call with `stream=False`,
+`reasoning_effort="medium"`, and `max_completion_tokens=2048`. JSON mode is enabled;
+Python additionally validates the exact fields, decision, reason, and case
+reference before updating memory. Groq SDK transport retries may occur for
+transient failures. The adapter reads the final answer from
+`completion.choices[0].message.content`, not the model's reasoning field.
+See the official [Groq SDK](https://github.com/groq/groq-python),
+[reasoning parameters](https://console.groq.com/docs/reasoning), and
+[JSON output documentation](https://console.groq.com/docs/structured-outputs).
+
+One sender can have several cases, even within the same thread or product. A
+thread is a clue, not an automatic merge rule. FOLLOW_UP can reference only a
+candidate belonging to this sender. GENERAL_INQUIRY, UNRELATED, and
+NEEDS_CLARIFICATION create no case. The final summary separates these business
+decisions from PROCESSING_ERROR. Empty/malformed responses, invalid references,
+authentication failures, rate limits, and provider/network failures are reported
+without changing case state for that email. Processing continues for later
+emails; the command exits 1 if any email failed. A Gmail selection/read failure
+aborts the preview with an error, not a successful empty result. No live run
+silently falls back to the mock provider.
+
+Preview state lasts **one run only**: IDs start again at `PREVIEW-001` after
+restart. Earlier complaints outside the selected batch are absent from candidate
+context, so a follow-up may need clarification. No permanent tracker is written.
+Neither command sends mail or changes Gmail messages, labels, or read status.
+
+### Test and verification status
+
+```sh
+python -m unittest discover -s tests -v
+python -m pip check
+```
+
+The credential-free suite includes the existing Step 2 tests and new tests for
+the acceptance scenario, two incidents in one old thread, invalid/cross-sender
+case references, provider errors, MIME bodies, newest-N ordering, and Groq SDK
+request parameters. Tests use fictional content and mocks; they make no real
+Groq calls. The offline acceptance scenario was verified. Real Groq decisions
+still require your local key and a live preview run; no live model behavior is
+claimed by these tests.
+
+## Step 3B: persistent case tracking in Google Sheets
+
+This milestone builds on the local Step 3A commit. Preview, demo, and inbox
+commands still work as before. Only `intake --save` writes decisions and original
+messages to your existing workbook; `sheets init` sets up its tracking tabs.
+
+### Authorize the existing workbook on macOS
+
+1. Activate the environment and ensure the package is installed:
+
+   ```sh
+   cd "$HOME/Documents/bank-llc-complaint-router"
+   source .venv/bin/activate
+   python -m pip install -e .
+   ```
+
+2. In the **same Google Cloud project** as your existing Desktop OAuth client,
+   open **APIs & Services → Library → Google Sheets API → Enable**. Keep Gmail
+   API enabled. Do not create a replacement desktop client.
+3. Open **Google Auth platform → Data Access → Add or Remove Scopes**. Keep
+   `https://www.googleapis.com/auth/gmail.readonly` and add
+   `https://www.googleapis.com/auth/spreadsheets`. Save the configuration.
+   In **Audience → Test users**, ensure the demo account is listed while the
+   app is External/Testing. Workspace accounts may need administrator approval.
+4. Ensure that demo account has **Editor** access to your existing workbook.
+   The Sheets scope permits editing spreadsheets accessible to that account;
+   the app targets only the ID you configure. See Google's
+   [Sheets authorization scopes](https://developers.google.com/workspace/sheets/api/scopes).
+5. Edit your existing `.env` locally; do not replace it with `.env.example`:
+
+   ```sh
+   nano .env
+   ```
+
+   Add or update only `GOOGLE_SHEETS_SPREADSHEET_ID=YOUR_WORKBOOK_ID`. Use the
+   string between `/d/` and `/edit` in the workbook URL, not the full URL or a
+   tab's `gid`. Preserve your existing Groq key and model settings. The committed
+   `.env.example` contains only blank secret/ID placeholders.
+6. Verify all local secret and recovery paths are ignored and untracked:
+
+   ```sh
+   git check-ignore -v .env config/gmail/credentials.json config/gmail/token.json config/sheets/token.json config/sheets/state/probe/pending.json
+   git ls-files -- .env config/gmail/credentials.json config/gmail/token.json config/sheets
+   ```
+
+   The first command must show rules for every path; the second must print
+   nothing. `config/` already ignores the Sheets token and recovery state.
+7. Initialize the tabs:
+
+   ```sh
+   python -m complaint_router sheets init
+   ```
+
+   On first use, choose the **same demo Google account** in the browser and
+   grant Sheets read/write consent. The existing desktop client at
+   `config/gmail/credentials.json` is reused. The new token is stored separately
+   at **`config/sheets/token.json`** with private permissions. The Gmail token at
+   `config/gmail/token.json` is never changed or replaced; Gmail stays read-only.
+   Subsequent runs refresh/reuse the Sheets token. If Sheets consent expires or
+   is revoked, remove **only** `config/sheets/token.json`, then run init again.
+
+`sheets init` creates `Email Log` and `Complaint Summary` with their headers if
+missing. Run it twice to confirm setup; it leaves existing tracking rows and
+unrelated tabs intact. A named tracking tab with incompatible headers causes a
+clear error rather than overwriting existing data. After an initialization
+timeout, rerun init: metadata is re-read before any missing tabs are created.
+
+### Save intake decisions
+
+This sends selected email content and the sender's stored open-case context to
+Groq, and saves original message text and decisions in your configured workbook.
+Use your dedicated demo inbox and workbook with fictional data.
+
+```sh
+python -m complaint_router intake --save --limit 10
+```
+
+The newest N inbox messages are selected and processed oldest first. Before a
+Groq call, the app checks `Email Log` for that Gmail message ID. Completed emails
+are skipped without a model call. Sender-specific open cases and their prior
+linked messages come from Sheets, including complaints outside this Gmail batch.
+Cases with status `OPEN`, `IN_PROGRESS`, or `PENDING` are candidates; `CLOSED`
+and other statuses are excluded. Gmail account is recorded to keep inboxes apart.
+
+NEW_COMPLAINT creates a permanent `CASE-` reference and case row. IDs are
+deterministically generated in Python from workbook, Gmail account, and the
+original Gmail message ID, so retries keep the same reference. FOLLOW_UP must
+reference a supplied open candidate; it links to that permanent ID and advances
+last activity without creating another case. GENERAL_INQUIRY, UNRELATED, and
+NEEDS_CLARIFICATION only create an email log row. Failed model responses or
+provider calls create no rows and remain eligible for retry.
+
+| Tab | Columns |
+| --- | --- |
+| Email Log | Gmail Message ID, Thread ID, Received Time, Sender, Subject, Original Message, Intake Decision, Reason, Linked Case ID, Gmail Account |
+| Complaint Summary | Case ID, Sender, Issue Description, Status, Opened Time, Last Activity, Gmail Account |
+
+Original Message is the decoded body used by Agent 1 (plain text preferred,
+HTML converted to text, attachments skipped), with subject and sender stored
+separately. Issue Description is a short extract from the initial complaint,
+not a claim that the bank verified it. Times are UTC ISO timestamps. Every
+written cell uses explicit `stringValue`, so formula-like email text stays
+literal. Bodies beyond Sheets' 50,000-character cell limit are reported as
+errors rather than silently truncated or marked processed.
+
+The terminal summarizes newly logged emails, new cases, linked follow-ups,
+previously processed messages, recovered writes, and errors. Exit status is 1
+when any item fails. Recovery counts are separate from new rows in that run.
+
+### Safe retry and recovery
+
+Each email's log row and case creation/activity update are written together in
+one [atomic Sheets batch](https://developers.google.com/workspace/sheets/api/guides/batchupdate).
+Before sending, the app durably saves a private journal in
+`config/sheets/state/<workbook-hash>/pending.json`, containing the validated
+decision and exact target rows. A failed or uncertain write stops that save
+batch. Rerun the same command on the same Mac: recovery replays those **same
+cells** without another Groq call or new case ID, then checks the message log.
+It never retries an append operation. Keep the journal until the app clears it;
+it may contain fictional message text and is Git-ignored.
+
+This demo supports **one writer per workbook**. A local lock prevents overlapping
+commands on the same Mac. Do not run writers on multiple Macs, delete recovery
+state, or sort/insert/delete rows in the managed tabs during saves or recovery.
+Use filter views for inspection. If a pending target row was externally changed,
+the app stops without overwriting it; preserve the journal and review the row
+locally. Sheets has no compare-and-set transaction for concurrent independent
+writers, so cross-Mac coordination is outside this milestone.
+
+### Verify Step 3B
+
+```sh
+python -m unittest discover -s tests -v
+python -m pip check
+```
+
+Mocked tests cover the five-email scenario (two complaints, one follow-up, one
+general inquiry, one unrelated), a second run with zero new rows and zero model
+calls, and a restarted process linking a new follow-up to a permanent case from
+Sheets. They also cover atomic-write timeouts before/after acceptance, recovery,
+literal formula-like text, initialization twice, and separate OAuth tokens.
+The existing inbox, preview, and demo tests are included.
+
+These checks use fake Sheets and Groq services. No live workbook write is
+claimed by the test suite. After your local Sheets consent, run init and save,
+inspect both tabs, then rerun save to verify the printed skip count against your
+actual demo workbook. Acknowledgment emails, routing, and a dashboard are
+outside Step 3B and are handled separately.
+
+## Agent 2: classify saved cases
+
+Agent 2 reads permanent cases from `Complaint Summary` and loads only their
+linked `NEW_COMPLAINT` and `FOLLOW_UP` rows from `Email Log`, in received-time
+order. Matching is by **exact permanent case ID**, not sender, product, or thread:
+two card complaints from one sender remain two separate classification inputs.
+Only linked email subjects, bodies, message IDs, and received times are sent to
+the model; unrelated cases and inferred descriptions are not added as evidence.
+
+Install the new LangGraph dependency in the existing environment:
+
+```sh
+cd "$HOME/Documents/bank-llc-complaint-router"
+source .venv/bin/activate
+python -m pip install -e .
+```
+
+The command reuses your existing Sheets desktop authorization and Groq key.
+It needs no Gmail authorization or new Google scopes. Optionally edit `.env`
+locally and add `CLASSIFY_MODEL=YOUR_COMPATIBLE_MODEL`. Leaving it absent or blank
+uses the configured `INTAKE_MODEL` (which defaults to `openai/gpt-oss-120b`).
+No `.env` values are replaced by installation or schema setup.
+
+**The live command sends the saved case's linked email content to Groq and
+writes classification results to your existing workbook. Use fictional demo
+data.** Run:
+
+```sh
+python -m complaint_router classify --save
+```
+
+The command processes all permanent case IDs, including cases outside the newest
+Gmail batch. Missing columns are appended safely to the existing summary tab:
+
+| Column | Saved value |
+| --- | --- |
+| Product | Credit card, Personal loan, Deposit account, or Unknown |
+| Issue Type | A short description of the reported issue |
+| Agent 2 Summary | One or two factual sentences requested from the model |
+| Evidence | A short verbatim quote from a linked email's subject or body |
+| Evidence Message ID | The source Gmail message ID |
+| Classified Message IDs | JSON list of the case's eligible message IDs, in received order |
+
+Existing row data, statuses, permanent IDs, and named custom columns are
+preserved. Partial Agent 2 headers are reused, not duplicated. Unlabeled data or
+incompatible base headers cause an error rather than being overwritten. Original
+messages in `Email Log` are not rewritten. `sheets init` and future intake saves
+continue to work after the extra columns have been added.
+
+The inspectable `AGENT_2_SYSTEM_PROMPT` lives in `complaint_router/classify.py`.
+It instructs the model to preserve details such as checking versus savings,
+incorporate meaningful follow-up information, describe the customer's report,
+and avoid unsupported cause/resolution claims. Python validates the exact JSON
+fields, types, length bounds, and allowed product label. It also verifies the
+cited message belongs to this exact case and the quote occurs verbatim in that
+email's subject or body. This evidence check does not independently prove every
+statement in the model's summary; review summaries against the linked emails.
+
+An unchanged ordered message-ID list with an already valid saved result is
+skipped **before Groq is initialized or called**. New follow-ups change only
+their own case's ID list. Model configuration changes alone do not invalidate a
+case's saved result. `Email Log` is the original-message record: keep its original
+subjects and bodies unchanged. Validation/provider errors preserve prior
+classification fields and their old message-ID list, so an updated case remains
+eligible for retry. The CLI reports classified, unchanged, and error counts and
+returns status 1 if any case fails.
+
+### LangGraph handoff after saved intake
+
+The existing command now hands eligible saved messages to Agent 2:
+
+```sh
+python -m complaint_router intake --save --limit 10
+```
+
+The [LangGraph StateGraph](https://docs.langchain.com/oss/python/langgraph/graph-api)
+in `complaint_router/classify_graph.py` runs this sequence:
+
+```text
+saved_intake -> verify saved ID, decision, and case link
+            -> Agent 2 for NEW_COMPLAINT/FOLLOW_UP with a case
+            -> end for all other events
+```
+
+The graph calls the same `classify_case` function as the standalone CLI. Its
+state contains IDs and decisions, not email bodies or API keys. Preview and
+offline demo modes do not run Agent 2 or write classification fields.
+
+Intake is committed before classification. An Agent 2 failure does not undo or
+reprocess intake; eligible completed messages can retry classification when
+intake skips them on a rerun. For cases outside the selected batch, rerun
+`classify --save`. General inquiries, unrelated messages, clarification messages,
+and unsaved events never trigger Agent 2. A new complaint followed by a receipt
+in the same batch may classify that case once after each newly saved event.
+
+Classification writes reuse Step 3B's private recovery journal, fixed row
+positions, literal string cells, and one-writer-per-workbook lock. If a Sheets
+write times out, keep `config/sheets/state` and rerun on the same Mac. Recovery
+replays the validated write without another model call, then unchanged cases
+are skipped. A provider or validation failure makes no classification write;
+an uncertain write may already have been accepted and is resolved by recovery.
+Do not sort, insert, or delete managed rows while a write is pending.
+
+### Verification
+
+```sh
+python -m unittest discover -s tests -v
+python -m pip check
+```
+
+Credential-free tests cover same-sender card cases, ordered follow-up evidence,
+unchanged reruns with zero model calls, reclassification of only the changed
+case through LangGraph, invalid/cross-case evidence, provider failures, safe
+header extension, and write recovery. All previous inbox, intake, preview,
+demo, and persistence tests are included. These tests mock Groq and Sheets;
+they do not establish live model behavior or perform a live workbook write.
+Team assignment, routing, acknowledgments, and outgoing emails are outside
+this milestone.
+
+## Team routing and assignment emails (no LLM calls)
+
+Routing reads Agent 2's actual named columns from `Complaint Summary`: `Case ID`,
+`Product`, `Issue Type`, `Agent 2 Summary`, and `Classified Message IDs`. It uses
+ordinary Python only: no Groq client, language model, or LangGraph handoff runs.
+Intake, preview, demo, and classification commands remain available; none
+automatically triggers routing or sends assignment emails.
+
+### Prepare Team Directory in your workbook
+
+Create or use the **Team Directory** tab in the configured workbook. It must
+have **Team** and **Email** headers and exactly one row for each responsible
+team. Enter your teammates' actual addresses **only in the workbook**:
+
+| Product mapping | Team value | Email cell |
+| --- | --- | --- |
+| Credit card | Card Services | Enter the responsible teammate's address locally |
+| Personal loan | Loan Servicing | Enter the responsible teammate's address locally |
+| Deposit account | Banking Services | Enter the responsible teammate's address locally |
+
+The directory tab title and headers ignore capitalization and extra spaces
+(for example, `Team directory` and lowercase `product` are accepted). Optional
+**Product** and/or **Dept** columns are informational; labels such as `loan` or
+`banking general` do not need to match Agent 2's product vocabulary. **Team** is
+the only directory lookup key. Team values also ignore capitalization and extra
+spaces. Each Email cell must
+contain one bare address; display names, multiple addresses, missing/invalid
+addresses and duplicate team rows require review. Missing/ambiguous directory
+tabs or required headers produce an explicit setup error instead of an empty lookup.
+Addresses are never taken from the customer/sender, Groq output, or `.env`.
+Do not commit directory exports or teammates' real addresses.
+
+Unclassified cases display **Awaiting classification**. Unknown products,
+conflicting existing `Team`, `Dept`, `Department`, or `Assigned Team` case values,
+and unsafe/missing recipients display **Needs review** with a reason. Blocked
+cases are not sent. Existing case rows and Agent 2 output are not rewritten by
+routing. These planning statuses are shown in the terminal; delivery attempts
+are tracked separately in Assignments.
+
+### First command: inspect without side effects
+
+From the existing checkout with your environment active:
+
+```sh
+source .venv/bin/activate
+python -m complaint_router route --dry-run
+```
+
+This prints case ID, product, issue, team, recipient, status, and reason for every
+case. It performs **no workbook or local state writes, no sends, and no Gmail
+send authorization**. It does not create Assignments, recover pending writes,
+open OAuth in a browser, acquire a writer lock, or save refreshed tokens. It uses
+the existing Sheets token, refreshing it in memory if needed. If Sheets needs
+new consent, run the previously documented `sheets init` separately, then retry
+dry run. A dry run never turns into a send as a fallback.
+
+### Authorize the Bank LLC sender while preserving existing credentials
+
+1. In the same Google Cloud project as the existing Desktop OAuth client,
+   ensure **Gmail API** remains enabled. In **Google Auth platform → Data Access**,
+   retain the existing Gmail read-only and Sheets scopes and add
+   `https://www.googleapis.com/auth/gmail.send`.
+2. In **Audience → Test users**, include **bankllcmaryland@gmail.com** while the
+   OAuth app is in Testing. Use this exact Google account for sending; it must
+   be accessible to you. The application does not use aliases to bypass this check.
+3. Verify the new token and delivery recovery files are ignored/untracked:
+
+   ```sh
+   git check-ignore -v .env config/gmail/credentials.json config/gmail/token.json config/sheets/token.json config/gmail-send/token.json config/sheets/state/probe/pending.json
+   git ls-files -- .env config/gmail/credentials.json config/gmail/token.json config/sheets/token.json config/gmail-send config/sheets/state
+   ```
+
+   The first command must match every path; the second must print nothing.
+4. After reviewing a dry run, use an actual case ID from that output for the
+   first live assignment (replace `CASE_ID`):
+
+   ```sh
+   python -m complaint_router route --send --case-id CASE_ID
+   ```
+
+   On first use, choose **bankllcmaryland@gmail.com** in the browser. The new send
+   authorization requests `gmail.send` plus `gmail.readonly` for account identity
+   and Sent reconciliation. It reuses `config/gmail/credentials.json` and saves
+   a separate private token at **`config/gmail-send/token.json`**. It never
+   replaces the working Gmail read token or Sheets token. If the wrong account
+   was chosen, the command stops before assignment writes/sends; remove **only**
+   `config/gmail-send/token.json`, rerun the single-case command, and select the
+   required sender. Keep `.env` and the other credential files unchanged.
+
+After inspecting the first message and Assignments row, send all ready cases:
+
+```sh
+python -m complaint_router route --send
+```
+
+Each run verifies the sending account through Gmail's profile API before any
+assignment is sent. The From header is fixed to
+`Bank LLC Complaint Desk <bankllcmaryland@gmail.com>`. Only the validated directory
+email goes in To; there are no Cc/Bcc recipients. The fixed template is:
+
+```text
+Subject: [{{case_id}}] {{team}} — {{issue_type}}
+
+Hi {{team}},
+
+Case ID: {{case_id}}
+Product: {{product}}
+Issue: {{issue_type}}
+Summary: {{agent_2_summary}}
+
+Requested action: Please review this case and investigate the reported issue.
+
+Bank LLC Complaint Desk
+```
+
+A newly classified follow-up retains the case ID and prefixes the subject with
+`[Update]`. It uses the updated Agent 2 summary. The new classified ID set must
+strictly extend the sets of earlier routed notifications. A directory/summary
+change alone does not authorize a second email for the same message set; such
+conflicts are shown for review instead of automatically reassigning the case.
+
+### Delivery record and uncertain-send recovery
+
+Only the send path creates or extends **Assignments**. Existing rows/custom
+columns are preserved. It stores notification ID, case ID, classified message
+IDs, team, recipient, delivery status, Gmail sent-message ID, sent time, reason,
+and the exact template fields/outbound Message-ID. Writes use literal string
+cells and the existing private Sheets recovery journal.
+
+The notification identifier is stable for the workbook, permanent case ID, and
+sorted classified Gmail message set. It becomes the outbound MIME `Message-ID`
+and is saved with the intended assignment **before** Gmail is called. A second
+confirmed Sheets write reserves the send attempt with status **Sending**.
+Gmail requests use no application-level retries. Only a confirmed Gmail response
+or a verified Sent match permits status **Routed**. Unchanged routed assignments
+are skipped; one new classified follow-up produces one update notification.
+
+If delivery is uncertain, a later run searches Gmail Sent using
+`rfc822msgid:` and verifies the outbound Message-ID, sender, recipient, subject,
+and SENT label. A single confirmed match records its Gmail ID/time without
+resending. No match, conflicting matches, or a failed lookup leaves **Needs
+review**; the application never treats absence from search as proof of
+non-delivery. Later runs may reconcile after Gmail indexing catches up. Until
+an earlier notification is resolved, a newer update for that case is blocked.
+The Gmail API has no transactional send-and-Sheets-write operation, so the
+application conservatively favors manual review over a duplicate email.
+
+Keep `config/sheets/state` after any interrupted command. A saved Gmail
+confirmation in a pending Sheets journal can be recovered without another send.
+A crash after reserving a send but before making it may still require review;
+do not reset markers or delete rows to force another attempt. Review Gmail Sent
+and the record locally. The existing one-writer-per-workbook rule applies:
+use one Mac/writer and do not sort or structurally edit managed rows during
+sending/recovery. The standalone routing command does not start a polling loop;
+the optional worker described below runs the pipeline. The local dashboard is
+separate and does not run that pipeline.
+
+### Verification
+
+```sh
+python -m unittest discover -s tests -v
+python -m pip check
+```
+
+Tests use fictional directory addresses and mocked Gmail/Sheets. They cover
+the three mappings, invalid/missing/ambiguous recipients, wrong account,
+side-effect-free dry run, one-case sending, unchanged deduplication, follow-up
+updates, uncertain delivery/Sent reconciliation, preserved OAuth tokens, and
+pending-write recovery. Existing inbox, intake, preview, classification, and
+persistence tests are included. No live assignment emails were sent during
+implementation; first perform the dry run, then the explicit single-case test.
+See Google's [sending guide](https://developers.google.com/workspace/gmail/api/guides/sending),
+[Gmail scopes](https://developers.google.com/workspace/gmail/api/auth/scopes), and
+[Sent search documentation](https://developers.google.com/workspace/gmail/api/guides/filtering).
+
+## Polling worker
+
+The worker reuses saved intake, the existing LangGraph Agent 2 handoff, and the
+ordinary Python router, in that order. **It is a live pipeline:** it sends demo
+email content to Groq, writes cases/classifications to Sheets, and sends ready
+team assignment emails from Bank LLC. It can resume existing ready assignments,
+not only cases first seen in the current cycle. Use your dedicated fictional
+demo inbox and workbook.
+
+Prerequisites are the same working Gmail read, Groq, Sheets, and Bank LLC sending
+configuration documented above. Ensure Team Directory is ready and inspect
+`route --dry-run` before starting the live worker. The sending account must be
+`bankllcmaryland@gmail.com`; a different account stops setup without processing
+or sending. Existing tokens are reused independently; no `.env` values or OAuth
+scopes are changed by the implementation.
+
+From the existing checkout:
+
+```sh
+cd "$HOME/Documents/bank-llc-complaint-router"
+source .venv/bin/activate
+python -m pip install -e .
+python -m complaint_router worker --once
+```
+
+`--once` completes exactly one cycle and exits (status 1 if it reports errors).
+To run immediately and then keep polling:
+
+```sh
+python -m complaint_router worker
+```
+
+There is no initial 15-second wait. After a completed cycle, the worker waits
+15 seconds before the next one; it never overlaps its own cycles. Press **Ctrl+C**
+to stop cleanly and release the workbook lock. Preserve local recovery files
+after interruption or an error.
+
+Each cycle does the following:
+
+1. Verify the sending account and recover pending fixed-position Sheets writes.
+2. List the inbox, including read messages, and fetch bodies only for unprocessed
+   Gmail IDs. All unprocessed inbox messages are considered, without a newest-10
+   cap that could strand older arrivals. Saved intake runs oldest first.
+3. Resume classification from Sheets for all permanent cases, including cases
+   whose original emails are outside the current inbox. The existing LangGraph
+   saved-intake eligibility check calls the same shared Agent 2 classification
+   function as the standalone command. Each case is checked once per cycle,
+   after all that cycle's intake has been saved.
+4. Hold every failed classification case out of routing for that cycle, even if
+   it still has an older saved summary. Other successfully classified or unchanged
+   cases may proceed. The held case is retried on the next cycle; no second
+   classification attempt is made for it in the same cycle.
+5. Reuse the router's stable notification IDs, intended-send records, fixed
+   template, and Gmail Sent reconciliation. An idle rerun does not resend routed
+   assignments; a classified follow-up sends one update for its original case.
+
+Groq providers are created lazily. Already logged messages never call intake
+again, and unchanged cases skip classification before any model call. Idle
+cycles make zero Groq calls and send zero emails, though they still read Gmail
+and Sheets to check for work. A Gmail inbox-read failure does not prevent
+resuming valid saved work from Sheets. An uncertain local/Sheets write stops
+further stages until it can be recovered on a subsequent cycle. Uncertain email
+delivery stays under the router's review/reconciliation rules; it is never
+automatically resent.
+
+The worker holds the existing workbook writer lock for its entire session,
+including waits. Stop it before using standalone intake save, classify save,
+or route send against the same workbook. Dry run remains read-only and can be
+used for inspection. Use one writer/Mac per workbook and never delete recovery
+files to force another attempt.
+
+Routine stage chatter is suppressed, including email subjects, recipients,
+model prompts, and case summaries. Each completed cycle prints one short line:
+
+```text
+[timestamp] emails logged: 1 | cases classified: 1 | assignments sent: 1 | errors: 0
+```
+
+Counts describe confirmed new work in that cycle. Reconciled previous deliveries
+are not counted as newly sent emails. Errors include failed stages and routing
+items needing review. Continuous mode retries ordinary failures after the usual
+delay. If errors persist, stop the worker and use the unchanged standalone
+commands to inspect verbose intake/classification errors or routing dry-run
+reasons. Sheets remains the record of completed work across worker restarts.
+
+Verification uses fictional Gmail, Sheets, Groq, and delivery doubles. Tests
+cover complaint -> one case/one email, an idle zero-call poll, a same-case
+follow-up/update, failed-classification holds, work resumed outside the inbox,
+delivery reconciliation, immediate polling, `--once`, Ctrl+C, and lock exclusion.
+No live emails were sent during worker development. Run the full regression
+suite with:
+
+```sh
+python -m unittest discover -s tests -v
+python -m pip check
+```
+
+All standalone inbox, preview, demo, intake, classification, and routing commands
+remain available. The read-only dashboard below can run alongside the worker.
+
+## Local read-only Streamlit dashboard
+
+`app.py` displays your existing real workbook from
+`GOOGLE_SHEETS_SPREADSHEET_ID` in `.env`. It reuses the existing Sheets token.
+Opening the app, filtering, selecting a case, automatic refresh, and manual
+refresh **never run agents, call Groq, write to Sheets, recover writes, or send
+email**. The app never authorizes Gmail sending or opens Google OAuth. It has
+no worker/start/send buttons.
+
+Install the dependency and launch from the repository root:
+
+```sh
+cd "$HOME/Documents/bank-llc-complaint-router"
+source .venv/bin/activate
+python -m pip install -e .
+python -m streamlit run app.py
+```
+
+Open **http://127.0.0.1:8501** in your browser. The repository's
+`.streamlit/config.toml` binds the server to loopback and disables usage
+telemetry. This milestone does not publish or deploy anything. Press Ctrl+C in
+the dashboard terminal to stop it; this does not stop a separately running worker.
+If port 8501 is occupied, append `--server.port 8502` to the launch command and
+use that local port instead.
+
+The dashboard uses `persist_token=False, allow_authorization=False`: it may
+refresh an existing Sheets token in memory but never writes it to disk. If
+Sheets authorization or setup is missing, the app shows an error; perform the
+existing Google setup in a separate terminal before reopening/refreshing. Do not
+delete or replace working credentials. `.env`, all tokens, and workbook data
+remain local and uncommitted.
+
+### Ten-minute demo flow
+
+1. **ResolveAI overview:** the forest-green header and sage background lead into
+   four clickable cards in a 2×2 desktop grid: Total complaints, Credit Card,
+   Loan, and Banking. Counts use distinct permanent case IDs within the selected
+   Eastern original-receipt dates and case status; they remain independent of
+   category/search selections. Cards stack on narrow screens.
+   Clicking a card synchronizes the category dropdown; Total clears the category.
+2. **Classified complaints:** use the full-width search above the category
+   dropdown to search by case ID or any linked email subject, including a receipt.
+   The table shows one row per case: actual Case ID, original complaint email
+   subject, a colored classification badge, and current routing status. The count below
+   shows filtered X of total Y complaints. Search and category persist across
+   automatic and manual refreshes. Unclassified/Unknown products appear in All.
+3. **Case detail:** choose a case below the table. Show the full case ID, Agent 2 summary,
+   supporting quote and source Gmail ID, linked email subjects/timestamps/intake
+   decisions, receiving team, current routing status, confirmed send time when
+   recorded, and assignment history. Banking classification and Banking Services
+   routing are separate facts: a Banking case can still be Pending routing.
+   The linked-email count makes it clear that
+   multiple emails can belong to one permanent case ID.
+4. If a separate worker saves a follow-up, watch the next data refresh update the
+   queue. An earlier delivery remains visible in history while the current case
+   waits for classification or routing. The dashboard itself never advances it.
+
+The collapsed **Team routing overview** retains the emails/follow-ups/confirmed
+assignment metrics, all three team counts (including zero), and the team/status
+queue filters without crowding the main screen. Refresh and filtering remain
+read-only; styling uses escaped saved text, not generated content or model calls.
+
+**Date and case-status filters:** select a day/range using the original complaint
+date picker, or clear it for all dates. Receipt timestamps are converted to
+`America/New_York` before inclusive calendar-date comparison, including daylight
+saving time. Follow-up dates never move a case into a new date bucket. Saved
+`Status` values Closed/Resolved map to Resolved; other workflow values map to
+Open. This is separate from delivery status and is not inferred from summaries.
+The selected dates and case status apply to cards, table, status strip, and chart
+and are preserved across manual/15-second refreshes. The chart/feed also respect
+the category and search selections. The collapsed routing queue also respects
+the date/case-status scope; its aggregate workbook metrics remain labeled
+workbook-level diagnostics.
+
+The compact strip separates **Case status** (Open, Resolved) from **Routing**
+(Awaiting routing, Routed, Needs review), counting unique permanent IDs. Awaiting
+routing includes unclassified cases, unsent classifications, and pending updates;
+Needs review includes uncertain delivery. A new follow-up is still one existing
+case. The table displays **Update pending** when a previously delivered case has
+a newer linked version awaiting classification or delivery. Earlier confirmation
+stays in the case history; it never makes the new version appear Routed.
+
+Below the table, **Time to route** shows minutes from the original complaint's
+receipt to its first confirmed assignment, with exact case IDs and team names
+in chart tooltips. Follow-up update emails do not restart this timer. Cases
+without valid receipt/confirmation times or with negative timing are omitted.
+**Recent activity** lists the five newest saved complaint/follow-up receipt and
+confirmed-assignment events, newest first, using Eastern timestamp labels. It
+does not invent classification/resolution timestamps that Sheets does not store.
+Click an event to open its case without changing the active filters. The panels
+sit beside each other on desktop and stack on narrow screens.
+
+Full email bodies, sender addresses, and assignment recipient columns are not
+included in the dashboard projection. Visible summaries, subjects, evidence,
+and reasons also mask email-address text. The overview exposes aggregate counts;
+it does not show personal addresses. Case details display only the requested
+saved evidence and metadata, not full email bodies.
+
+### How saved statuses and counts are derived
+
+The reader locates `Email Log`, `Complaint Summary`, and `Assignments` by the same
+case/space normalization used for the directory lookup, then reads their actual
+headers. Joins use exact permanent case IDs and Gmail message IDs; sender or
+thread similarity never merges cases. Missing/ambiguous tabs or required headers
+are explicit data/setup errors. An absent Assignments tab is allowed before the
+first delivery, without creating it.
+
+| Queue status | Saved evidence |
+| --- | --- |
+| Awaiting classification | A linked NEW_COMPLAINT/FOLLOW_UP ID is absent from the saved classified ID set, or classification fields have not been saved |
+| Pending routing | All eligible linked IDs are classified, but no matching latest-version delivery is confirmed |
+| Routed | A matching latest-version assignment has status Routed, a Gmail sent-message ID, and the mapped team; any recorded template fields must agree |
+| Delivery uncertain | A saved Sending/Delivery uncertain attempt is unresolved; its saved reason is shown |
+| Needs review | A saved review reason, invalid confirmation, unknown product, conflicting department, or inconsistent case evidence requires attention |
+
+Assignment updates are counted by unique case ID, not notification rows. The
+overview's confirmed-assignment count includes a case with an earlier successful
+delivery even while a follow-up is pending. Team counts use that case's **latest
+confirmed team**, so each case contributes once. Current-version queue status
+can therefore be Pending routing or Awaiting classification while an earlier
+delivery still contributes to the confirmed-delivery metrics. History preserves
+all attempts and updates.
+
+The main view is a [Streamlit fragment](https://docs.streamlit.io/develop/api-reference/execution-flow/st.fragment)
+that refreshes approximately every 15 seconds while the browser session is active.
+**Refresh** reads immediately. Filter/selection interactions reuse the current
+snapshot until the next refresh is due. The app shows the **last successful
+data refresh** separately from **Last recorded activity**, derived from saved
+received/activity/sent timestamps (displayed as ISO timestamps with UTC offsets).
+
+The current worker persists no heartbeat or cycle-event table. The dashboard
+therefore does **not** claim it is Running; case/email activity is not a worker
+heartbeat. On a Sheets read error, an error banner appears and the last good
+snapshot remains visible with a stale-data warning. Before any successful read,
+the app shows no metrics instead of presenting a failed read as an empty workbook.
+An initialized, successfully read empty workbook correctly shows zero counts.
+
+### Dashboard verification
+
+```sh
+python -m unittest discover -s tests -v
+python -m pip check
+```
+
+Fixtures cover a new complaint, a follow-up, classification without delivery,
+confirmed delivery, update deduplication, exact-ID joins, filters, recorded
+uncertainty, and zero-count teams. Streamlit AppTest exercises filtering and
+refresh, including a failed refresh retaining the last snapshot. Tests block
+Groq/Gmail initialization, verify no Sheets writes, and ensure personal/body
+columns are discarded. A live read and local UI smoke check verified the real
+workbook without starting agents or sending email.
 
 ## Team workflow
 
