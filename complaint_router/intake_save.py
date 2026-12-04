@@ -5,9 +5,10 @@ import sys
 
 from complaint_router.intake import DECISIONS, ProcessingError, display_text, validate_decision
 from complaint_router.sheets_store import CASES, LOG, SheetsStore, workbook_lock
+from complaint_router.sheets_requests import SheetsRequestError
 
 
-def run_saved(emails, provider, store, account, get_classifier=None):
+def run_saved(emails, provider, store, account, get_classifier=None, *, diagnose=None):
     counts = Counter(logged=0, cases=0, followups=0, skipped=0, errors=0, recovered=0)
     print(f"Provider: {display_text(provider.name)} | Model: {display_text(provider.model)}", flush=True)
     print("SAVE mode: Gmail remains read-only; decisions and original messages are stored in Sheets.", flush=True)
@@ -34,10 +35,12 @@ def run_saved(emails, provider, store, account, get_classifier=None):
             print("Recovered one pending atomic write without another model call.", flush=True)
         for email in sorted({email.message_id: email for email in emails}.values(),
                             key=lambda item: (item.received_ms, item.message_id)):
+            reference = None
             try:
                 properties, data = store.snapshot()
                 existing = next((row for row in data[LOG][1:] if row[0] == email.message_id), None)
                 if existing:
+                    reference = existing[8]
                     if existing[9] != account or existing[6] not in DECISIONS:
                         raise ProcessingError("Existing email row has incompatible account/decision; review it locally.")
                     if existing[6] in ("NEW_COMPLAINT", "FOLLOW_UP") and not any(
@@ -67,15 +70,22 @@ def run_saved(emails, provider, store, account, get_classifier=None):
                     break
             except Exception as error:
                 counts["errors"] += 1
+                if diagnose:
+                    diagnose("intake", "Error", reference, error=error)
                 reason = str(error) if isinstance(error, ProcessingError) else (
                     "Provider or Sheets operation failed; item remains eligible for retry."
                 )
                 print(f"PROCESSING_ERROR | {display_text(email.subject)} | {reason}", file=sys.stderr, flush=True)
+                if isinstance(error, SheetsRequestError) and error.status == 429:
+                    counts["quota_exhausted"] = 1
+                    break
                 if store.pending.exists():
                     print("Write outcome is uncertain. Stopping; rerun on this Mac with the recovery journal intact.", file=sys.stderr)
                     break
-    except Exception:
+    except Exception as error:
         counts["errors"] += 1
+        if diagnose:
+            diagnose("intake", "Error", reason="Sheets recovery failed; preserve recovery state and retry.")
         print("Sheets recovery failed. Preserve config/sheets/state and retry; no new emails were processed.", file=sys.stderr)
     print(f"Newly logged emails: {counts['logged']} | New cases: {counts['cases']} | "
           f"Linked follow-ups: {counts['followups']} | Previously processed: {counts['skipped']} | "

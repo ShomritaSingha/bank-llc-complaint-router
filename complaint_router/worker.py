@@ -1,17 +1,18 @@
-"""Polling worker: saved intake -> existing Agent 2 graph -> guarded routing."""
+"""Polling worker: intake -> Agent 2 graph -> saved Agent 3 draft -> routing."""
 
-from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
 import sys
 import time
 
 from complaint_router.classify import classify_cases
+from complaint_router.assess import assess_cases, AssessProvider
 from complaint_router.inbox import timestamp
 from complaint_router.intake import DECISIONS, ProcessingError
 from complaint_router.intake_gmail import read_newest_emails
 from complaint_router.intake_save import run_saved
 from complaint_router.routing import RoutingStore, run_routes
 from complaint_router.sheets_store import LOG, SheetsStore, workbook_lock
+from complaint_router.worker_diagnostics import CycleCounts, safe_reason
 
 
 class QuietOutput:
@@ -41,47 +42,91 @@ class LazyIntake:
             self.provider.client.close()
 
 
-def run_cycle(store, gmail, account, intake, get_classifier, sender):
-    """Caller holds the workbook lock. Return confirmed counts, not stage logs."""
-    counts = Counter(logged=0, classified=0, sent=0, errors=0)
+def run_cycle(store, gmail, account, intake, get_classifier, sender, *, get_assessor=None):
+    assessor = None
+    def default_assessor():
+        nonlocal assessor
+        if assessor is None:
+            assessor = AssessProvider()
+        return assessor
+    with store.read_session():
+        try:
+            return _run_cycle(store, gmail, account, intake, get_classifier, sender, get_assessor or default_assessor)
+        finally:
+            if assessor is not None:
+                assessor.client.close()
+
+
+def _run_cycle(store, gmail, account, intake, get_classifier, sender, get_assessor):
+    """Caller holds the workbook lock. Retain only sanitized stage diagnostics."""
+    counts = CycleCounts()
     sink = QuietOutput()
     with redirect_stdout(sink), redirect_stderr(sink):
         try:
             sender.verify_account()  # Stop before any recovery/intake writes on mismatch.
-            store.recover()
-            _, data = store.snapshot()
         except Exception:
             counts["errors"] += 1
+            counts.report("routing", "Error", reason="Sender account verification failed; check the authorized Bank LLC account. No work started.")
+            return counts
+        try:
+            store.recover()
+            _, data = store.snapshot()
+        except Exception as error:
+            counts["errors"] += 1
+            counts.report("intake", "Error", error=error)
             return counts
         try:
             completed = {row[0] for row in data[LOG][1:] if row[9] == account and row[6] in DECISIONS}
             # No newest-10 cap: old unprocessed inbox messages must not starve.
             emails = read_newest_emails(gmail, limit=None, skip_ids=completed)
             # Defer handoff until all current intake decisions have been saved.
-            intake_counts = run_saved(emails, intake, store, account)
+            intake_counts = run_saved(emails, intake, store, account, diagnose=counts.report)
             counts["logged"] = intake_counts["logged"]
             counts["errors"] += intake_counts["errors"]
-        except Exception:
+            if intake_counts["quota_exhausted"]:
+                return counts
+        except Exception as error:
             counts["errors"] += 1
+            counts.report("intake", "Error", error=error)
             # Saved cases can still progress when Gmail's current read fails.
         if store.pending.exists():
             return counts
         failed_cases = set()
         try:
-            classification = classify_cases(store, get_classifier, use_handoff=True, failed_cases=failed_cases)
+            classification = classify_cases(store, get_classifier, use_handoff=True, failed_cases=failed_cases,
+                                             diagnose=counts.report)
             counts["classified"] = classification["classified"]
             counts["errors"] += classification["errors"]
-        except Exception:
+            if classification["quota_exhausted"]:
+                return counts
+        except Exception as error:
             counts["errors"] += 1
+            counts.report("classification", "Error", error=error)
             return counts  # Cannot establish which classifications are current.
         if store.pending.exists():
             return counts  # Recover an uncertain write next cycle, before new work.
         try:
-            routes = run_routes(RoutingStore(store), dry_run=False, sender=sender, held_case_ids=failed_cases)
-            counts["sent"] = routes["sent"]
-            counts["errors"] += routes["errors"] + routes["review"] + routes["awaiting"]
-        except Exception:
+            assessment = assess_cases(store, get_assessor, held_case_ids=failed_cases,
+                                      failed_cases=failed_cases, diagnose=counts.report)
+            counts["assessed"] = assessment["assessed"]
+            counts["errors"] += assessment["errors"]
+            if assessment["quota_exhausted"] or store.pending.exists():
+                return counts
+        except Exception as error:
             counts["errors"] += 1
+            counts.report("assessment", "Error", error=error)
+            return counts
+        try:
+            routes = run_routes(RoutingStore(store), dry_run=False, sender=sender, held_case_ids=failed_cases,
+                                diagnose=counts.report)
+            counts["sent"] = routes["sent"]
+            counts["errors"] += routes["errors"]
+            counts["review"] = routes["review"]
+            counts["awaiting"] = routes["awaiting"]
+            counts["awaiting_draft"] = routes["awaiting_draft"]
+        except Exception as error:
+            counts["errors"] += 1
+            counts.report("routing", "Error", error=error)
     return counts
 
 
@@ -93,10 +138,16 @@ def poll(store, cycle, *, once=False, sleep=time.sleep):
             while True:
                 try:
                     counts = cycle()
-                except Exception:
-                    counts = Counter(errors=1)
+                except Exception as error:
+                    counts = CycleCounts()
+                    counts["errors"] = 1
+                    counts.report("worker", "Error", error=error)
+                for stage, status, case, reason in getattr(counts, "diagnostics", ()):
+                    print(f"[{stage}] {status} | case: {case} | {reason}", flush=True)
                 print(f"[{timestamp()}] emails logged: {counts['logged']} | cases classified: {counts['classified']} | "
-                      f"assignments sent: {counts['sent']} | errors: {counts['errors']}", flush=True)
+                      f"assignments sent: {counts['sent']} | drafts saved: {counts['assessed']} | "
+                      f"awaiting draft: {counts['awaiting_draft']} | needs review: {counts['review']} | "
+                      f"awaiting classification: {counts['awaiting']} | errors: {counts['errors']}", flush=True)
                 if once:
                     return int(counts["errors"] > 0)
                 sleep(15)
@@ -127,10 +178,9 @@ def worker_command(*, once=False):
         gmail = gmail_connect()
         account = gmail.users().getProfile(userId="me", fields="emailAddress").execute()["emailAddress"].casefold()
         sender = GmailSender(sender_connect())
-        sender.verify_account()
         return poll(store, lambda: run_cycle(store, gmail, account, intake, get_classifier, sender), once=once)
     except (ProcessingError, SetupError) as error:
-        print(f"Worker setup failed: {error}", file=sys.stderr)
+        print(f"Worker setup failed: {safe_reason(error)}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         print("\nWorker stopped. Recovery state preserved.")
