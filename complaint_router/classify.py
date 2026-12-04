@@ -29,10 +29,14 @@ class ClassifyProvider(GroqProvider):
 
 
 def ensure_classification_columns(store):
-    """Append missing named columns, retaining all current data and column order."""
+    ensure_case_columns(store, CLASSIFICATION_COLUMNS)
+
+
+def ensure_case_columns(store, names):
+    """Append missing named columns, preserving existing data and column order."""
     properties, data = store.snapshot()
     headers = data[CASES][0]
-    new_headers = headers + [name for name in CLASSIFICATION_COLUMNS if name not in headers]
+    new_headers = headers + [name for name in names if name not in headers]
     if new_headers == headers:
         return
     prop = properties[CASES]

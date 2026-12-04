@@ -35,6 +35,10 @@ def main() -> int:
     route_mode.add_argument("--dry-run", action="store_true", help="Read and show plans; no writes or Gmail send authorization")
     route_mode.add_argument("--send", action="store_true", help="Send ready assignments from Bank LLC")
     route.add_argument("--case-id", help="Restrict routing to one exact permanent case ID")
+    assess = commands.add_parser("assess", help="Save Agent 3 risk assessments and draft resolution plans")
+    assess.add_argument("--save", action="store_true", required=True)
+    assess.add_argument("--case-id", help="Assess only this case")
+
     worker = commands.add_parser("worker", help="Run intake, classification, and routing every 15 seconds")
     worker.add_argument("--once", action="store_true", help="Run one live cycle and stop")
     args = parser.parse_args()
@@ -61,6 +65,10 @@ def main() -> int:
         from complaint_router.routing import route_command
 
         return route_command(dry_run=args.dry_run, case_id=args.case_id)
+    if args.command == "assess":
+        from complaint_router.assess import assess_command
+
+        return assess_command(args.case_id)
     if args.command == "worker":
         from complaint_router.worker import worker_command
 
