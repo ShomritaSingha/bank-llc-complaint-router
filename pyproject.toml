@@ -20,3 +20,6 @@ dependencies = [
 
 [tool.setuptools.packages.find]
 include = ["complaint_router*"]
+
+[tool.poetry]
+packages = [{ include = "complaint_router" }]
