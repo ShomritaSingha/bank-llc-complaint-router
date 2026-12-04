@@ -19,6 +19,51 @@ assignment delivery in order. A local read-only Streamlit dashboard displays
 the saved workbook. Customer acknowledgments remain for later steps. Keep all demos fictional
 and real complaint data out of this public repository.
 
+## Architecture
+
+The Python worker runs intake, classification, and routing in order and resumes
+unfinished work from Sheets. LangGraph handles the **saved-intake eligibility
+check and Agent 2 handoff**; polling, case persistence, recipient lookup, and
+email delivery are ordinary Python.
+
+```mermaid
+flowchart TD
+    A["Bank LLC Gmail inbox"] --> B["Python worker<br/>Immediate cycle; wait 15 seconds after each cycle"]
+    B -->|Unprocessed Gmail message IDs| C["Agent 1 · Groq intake and incident matching"]
+
+    C -->|NEW_COMPLAINT| D["Python · Generate permanent CASE- reference"]
+    C -->|FOLLOW_UP| E["Python · Link to existing case ID"]
+    C -->|Inquiry, unrelated, or unclear| F["Log intake decision · no new case"]
+    D --> G[("Google Sheets · Email Log and Complaint Summary")]
+    E --> G
+    F --> G
+    G -->|Sender's open cases| C
+
+    G -->|Saved NEW_COMPLAINT or FOLLOW_UP linked to a case| LG["LangGraph<br/>saved_intake eligibility → agent_2"]
+    LG --> H["Agent 2 · Groq product, issue, summary, quoted evidence<br/>Python skips unchanged cases and validates output"]
+    H -->|Save validated classification| G
+    H -->|Current validated case| I["Python router · product-to-team rules, no LLM calls"]
+    H -->|Classification fails| R["Hold this case; retry next worker cycle"]
+    R --> B
+    J[("Google Sheets · Team Directory")] -->|Unique matching team email| I
+
+    I --> N["Python delivery guard<br/>Verify Bank LLC sender; skip unchanged notifications"]
+    N -->|Persist intent before sending| L[("Google Sheets · Assignments")]
+    L -->|Existing delivery state| N
+    N -->|Ready notification with saved intent| S["Gmail send · Bank LLC Complaint Desk"]
+    S --> K["Responsible team's inbox"]
+    S -->|Confirmed Gmail sent-message ID and time| L
+    S -->|Uncertain outcome; next run| U["Reconcile Gmail Sent by stable outbound ID<br/>Otherwise Needs review; no automatic resend"]
+    U --> L
+
+    G --> M["Streamlit dashboard · read-only saved records"]
+    L --> M
+```
+
+- **Groq powers the two agents.** Python handles case IDs, recipient lookup, and email delivery; routing makes no LLM calls.
+- **Case IDs link related emails.** A follow-up updates the original case, so it does not increase the unique complaint count.
+- **The worker and Streamlit run separately.** The dashboard reads saved records, so refreshing it never triggers a model call or resends an email.
+
 ## macOS setup
 
 Install Python 3.10 or newer and Git first. Copy and paste these commands into
