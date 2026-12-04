@@ -134,18 +134,33 @@ def classify_case(store, case_id, get_provider):
     return "classified"
 
 
-def classify_cases(store, get_provider):
+def classify_cases(store, get_provider, *, use_handoff=False, failed_cases=None):
     counts = Counter(classified=0, skipped=0, errors=0)
     store.recover()
     ensure_classification_columns(store)
     _, data = store.snapshot()
+    graph = None
+    if use_handoff:
+        from complaint_router.classify_graph import build_handoff
+
+        graph = build_handoff(store, get_provider)
     for row in data[CASES][1:]:
         if not row[0]:
             continue
         try:
-            counts[classify_case(store, row[0], get_provider)] += 1
+            if graph is None:
+                result = classify_case(store, row[0], get_provider)
+            else:
+                emails = linked_emails(data, row)
+                last = next(log for log in data[LOG][1:] if log[0] == emails[-1]["message_id"])
+                result = graph.invoke({"message_id": last[0], "case_id": row[0], "decision": last[6]})["result"]
+                if result == "ineligible":
+                    raise ProcessingError("Saved case has no eligible intake event for Agent 2.")
+            counts[result] += 1
         except Exception as error:
             counts["errors"] += 1
+            if failed_cases is not None:
+                failed_cases.add(row[0])
             reason = str(error) if isinstance(error, ProcessingError) else "Provider or Sheets request failed; retry is required."
             print(f"Agent 2 ERROR: {row[0]} | {reason}", file=sys.stderr, flush=True)
             if store.pending.exists():

@@ -35,6 +35,8 @@ def main() -> int:
     route_mode.add_argument("--dry-run", action="store_true", help="Read and show plans; no writes or Gmail send authorization")
     route_mode.add_argument("--send", action="store_true", help="Send ready assignments from Bank LLC")
     route.add_argument("--case-id", help="Restrict routing to one exact permanent case ID")
+    worker = commands.add_parser("worker", help="Run intake, classification, and routing every 15 seconds")
+    worker.add_argument("--once", action="store_true", help="Run one live cycle and stop")
     args = parser.parse_args()
     if args.command is None:
         print("Bank LLC complaint router is ready.")
@@ -59,6 +61,10 @@ def main() -> int:
         from complaint_router.routing import route_command
 
         return route_command(dry_run=args.dry_run, case_id=args.case_id)
+    if args.command == "worker":
+        from complaint_router.worker import worker_command
+
+        return worker_command(once=args.once)
 
     from complaint_router.gmail_auth import connect
     from complaint_router.inbox import run_checks, timestamp

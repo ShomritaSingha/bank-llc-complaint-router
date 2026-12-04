@@ -73,11 +73,13 @@ def extract_body(payload: dict) -> str:
     return "\n".join(line.strip() for line in "".join(parser.text).splitlines() if line.strip())
 
 
-def read_newest_emails(service, limit: int = 10) -> list[Email]:
+def read_newest_emails(service, limit: int | None = 10, *, skip_ids=None) -> list[Email]:
     # Step 2 already lists every INBOX message and sorts by received timestamp.
     newest = fetch_snapshot(service, {}).messages[:limit]
     emails = []
     for item in reversed(newest):
+        if skip_ids is not None and item.id in skip_ids:
+            continue
         data = service.users().messages().get(
             userId="me", id=item.id, format="full",
             fields="id,threadId,internalDate,payload",

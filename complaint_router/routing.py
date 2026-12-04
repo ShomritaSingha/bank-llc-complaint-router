@@ -161,8 +161,9 @@ def show(plan):
         plan.team or "-", plan.recipient or "-", plan.status, plan.reason)), flush=True)
 
 
-def run_routes(store, *, dry_run=True, case_id=None, sender=None):
+def run_routes(store, *, dry_run=True, case_id=None, sender=None, held_case_ids=None):
     counts = Counter(sent=0, reconciled=0, skipped=0, review=0, awaiting=0, errors=0)
+    held_case_ids = set(held_case_ids or ())
     plans = store.plans()
     if case_id and not any(plan.case_id == case_id for plan in plans):
         raise ProcessingError("Requested case ID was not found; no assignments sent.")
@@ -179,6 +180,8 @@ def run_routes(store, *, dry_run=True, case_id=None, sender=None):
     # A previously attempted send is never automatically sent again. Even zero
     # search results can mean delayed indexing rather than non-delivery.
     for record in store.assignments():
+        if record.get("Case ID") in held_case_ids:
+            continue
         if case_id and record.get("Case ID") != case_id:
             continue
         if record.get("Delivery Status") not in ("Sending", "Needs review") or not record.get("Outbound Message-ID"):
@@ -205,6 +208,9 @@ def run_routes(store, *, dry_run=True, case_id=None, sender=None):
             except Exception:
                 return counts
     for plan in store.plans():
+        if plan.case_id in held_case_ids:
+            counts["held"] += 1
+            continue
         if case_id and plan.case_id != case_id:
             continue
         show(plan)

@@ -13,9 +13,10 @@ sender or conversation remain separate. No subject or sender search is required.
 Step 3A adds Agent 1's intake preview, using Groq or an explicitly offline mock
 demo. It creates temporary cases in memory and links identifiable follow-ups.
 Step 3B adds persistent case tracking in an existing Google Sheets workbook.
-Agent 2 classifies saved cases with supporting evidence. Customer acknowledgments,
-Team routing uses fixed Python rules and an explicit send command. Workers,
-automatic orchestration, and a frontend remain for later steps. Keep all demos fictional
+Agent 2 classifies saved cases with supporting evidence. Team routing uses fixed
+Python rules. An optional polling worker runs intake, classification, and team
+assignment delivery in order. Customer acknowledgments and a dashboard remain
+for later steps. Keep all demos fictional
 and real complaint data out of this public repository.
 
 ## macOS setup
@@ -720,7 +721,8 @@ A crash after reserving a send but before making it may still require review;
 do not reset markers or delete rows to force another attempt. Review Gmail Sent
 and the record locally. The existing one-writer-per-workbook rule applies:
 use one Mac/writer and do not sort or structurally edit managed rows during
-sending/recovery. No automatic routing orchestration or dashboard is added.
+sending/recovery. The standalone routing command does not start a polling loop;
+the optional worker described below runs the pipeline. No dashboard is added.
 
 ### Verification
 
@@ -739,6 +741,106 @@ implementation; first perform the dry run, then the explicit single-case test.
 See Google's [sending guide](https://developers.google.com/workspace/gmail/api/guides/sending),
 [Gmail scopes](https://developers.google.com/workspace/gmail/api/auth/scopes), and
 [Sent search documentation](https://developers.google.com/workspace/gmail/api/guides/filtering).
+
+## Polling worker
+
+The worker reuses saved intake, the existing LangGraph Agent 2 handoff, and the
+ordinary Python router, in that order. **It is a live pipeline:** it sends demo
+email content to Groq, writes cases/classifications to Sheets, and sends ready
+team assignment emails from Bank LLC. It can resume existing ready assignments,
+not only cases first seen in the current cycle. Use your dedicated fictional
+demo inbox and workbook.
+
+Prerequisites are the same working Gmail read, Groq, Sheets, and Bank LLC sending
+configuration documented above. Ensure Team Directory is ready and inspect
+`route --dry-run` before starting the live worker. The sending account must be
+`bankllcmaryland@gmail.com`; a different account stops setup without processing
+or sending. Existing tokens are reused independently; no `.env` values or OAuth
+scopes are changed by the implementation.
+
+From the existing checkout:
+
+```sh
+cd /Users/shomritasingha/Documents/bank-llc-complaint-router
+source .venv/bin/activate
+python -m pip install -e .
+python -m complaint_router worker --once
+```
+
+`--once` completes exactly one cycle and exits (status 1 if it reports errors).
+To run immediately and then keep polling:
+
+```sh
+python -m complaint_router worker
+```
+
+There is no initial 15-second wait. After a completed cycle, the worker waits
+15 seconds before the next one; it never overlaps its own cycles. Press **Ctrl+C**
+to stop cleanly and release the workbook lock. Preserve local recovery files
+after interruption or an error.
+
+Each cycle does the following:
+
+1. Verify the sending account and recover pending fixed-position Sheets writes.
+2. List the inbox, including read messages, and fetch bodies only for unprocessed
+   Gmail IDs. All unprocessed inbox messages are considered, without a newest-10
+   cap that could strand older arrivals. Saved intake runs oldest first.
+3. Resume classification from Sheets for all permanent cases, including cases
+   whose original emails are outside the current inbox. The existing LangGraph
+   saved-intake eligibility check calls the same shared Agent 2 classification
+   function as the standalone command. Each case is checked once per cycle,
+   after all that cycle's intake has been saved.
+4. Hold every failed classification case out of routing for that cycle, even if
+   it still has an older saved summary. Other successfully classified or unchanged
+   cases may proceed. The held case is retried on the next cycle; no second
+   classification attempt is made for it in the same cycle.
+5. Reuse the router's stable notification IDs, intended-send records, fixed
+   template, and Gmail Sent reconciliation. An idle rerun does not resend routed
+   assignments; a classified follow-up sends one update for its original case.
+
+Groq providers are created lazily. Already logged messages never call intake
+again, and unchanged cases skip classification before any model call. Idle
+cycles make zero Groq calls and send zero emails, though they still read Gmail
+and Sheets to check for work. A Gmail inbox-read failure does not prevent
+resuming valid saved work from Sheets. An uncertain local/Sheets write stops
+further stages until it can be recovered on a subsequent cycle. Uncertain email
+delivery stays under the router's review/reconciliation rules; it is never
+automatically resent.
+
+The worker holds the existing workbook writer lock for its entire session,
+including waits. Stop it before using standalone intake save, classify save,
+or route send against the same workbook. Dry run remains read-only and can be
+used for inspection. Use one writer/Mac per workbook and never delete recovery
+files to force another attempt.
+
+Routine stage chatter is suppressed, including email subjects, recipients,
+model prompts, and case summaries. Each completed cycle prints one short line:
+
+```text
+[timestamp] emails logged: 1 | cases classified: 1 | assignments sent: 1 | errors: 0
+```
+
+Counts describe confirmed new work in that cycle. Reconciled previous deliveries
+are not counted as newly sent emails. Errors include failed stages and routing
+items needing review. Continuous mode retries ordinary failures after the usual
+delay. If errors persist, stop the worker and use the unchanged standalone
+commands to inspect verbose intake/classification errors or routing dry-run
+reasons. Sheets remains the record of completed work across worker restarts.
+
+Verification uses fictional Gmail, Sheets, Groq, and delivery doubles. Tests
+cover complaint -> one case/one email, an idle zero-call poll, a same-case
+follow-up/update, failed-classification holds, work resumed outside the inbox,
+delivery reconciliation, immediate polling, `--once`, Ctrl+C, and lock exclusion.
+No live emails were sent during worker development. Run the full regression
+suite with:
+
+```sh
+python -m unittest discover -s tests -v
+python -m pip check
+```
+
+All standalone inbox, preview, demo, intake, classification, and routing commands
+remain available. The dashboard is the next milestone.
 
 ## Team workflow
 
