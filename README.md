@@ -1,5 +1,7 @@
 # Bank LLC complaint router
 
+**[Open the live ResolveAI dashboard](https://bank-llc-complaint-routing.streamlit.app/)**
+
 Our team is building a complaint-routing system for the fictional Bank LLC.
 The eventual system will track demo complaints in Google Sheets and route them
 to Card Services, Loan Servicing, or Banking Services.
