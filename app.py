@@ -1,14 +1,15 @@
 """Local, read-only ResolveAI dashboard for Bank LLC's saved Sheets records."""
 
 from html import escape
-import time
+import re
 
 import streamlit as st
 
 from complaint_router.dashboard import (
-    DashboardReadError, STATUSES, category_counts, complaint_category, complaint_subject,
+    DashboardRefresh, STATUSES, category_counts, complaint_category, complaint_subject,
     filter_cases, filter_complaints, load_dashboard, redact_addresses,
-    EASTERN, filter_case_scope, parsed_time, recent_activity, routing_label, status_counts, time_to_route,
+    EASTERN, filter_case_scope, parsed_time, recent_activity, routing_label, status_counts,
+    case_key, source_label, team_case_counts, latest_live_route,
 )
 from complaint_router.routing_policy import TEAMS
 
@@ -63,6 +64,8 @@ h1 { font-size: 2rem !important; margin-bottom: 0 !important; }
 .badge.routed { background:#dcebdd; color:#2d693d; } .badge.pending { background:#fbefda; color:#8b662b; }
 .complaint-table th:first-child { width:30%; } .complaint-table th:last-child { width:21%; }
 .st-key-activity_feed button { text-align:left; justify-content:flex-start; height:auto; min-height:62px; }
+[class*="st-key-queue_case_"] button { text-align:left; justify-content:flex-start; }
+.st-key-case_detail [data-testid="stText"] pre { white-space:pre-wrap; overflow-wrap:anywhere; }
 .complaint-table td:last-child .badge { white-space:normal; }
 @media(max-width:640px) {
   [data-testid="stMainBlockContainer"] { padding-left:16px; padding-right:16px; }
@@ -91,6 +94,9 @@ def safe_rows(rows, columns):
     return [{name: redact_addresses(row.get(name, "")) for name in columns} for row in rows]
 
 
+PAGE_SIZE = 5
+
+
 def choose_category(category):
     st.session_state.complaint_category = category
 
@@ -99,39 +105,33 @@ def request_refresh():
     st.session_state.dashboard_force_read = True
 
 
-def select_event(case_id):
-    st.session_state.selected_case = case_id
+def clear_filters():
+    for key, value in {"complaint_dates": (), "case_status_filter": "All", "complaint_category": "All",
+                       "complaint_search": "", "routing_team": "All teams", "routing_status": "All statuses",
+                       "source_filter": "All sources", "selected_case": None, "queue_page": 1}.items():
+        st.session_state[key] = value
 
 
-def render_activity_and_chart(cases):
-    import altair as alt
+def select_event(key):
+    st.session_state.selected_case = key
 
-    chart, activity = st.columns([1, 1], gap="large")
-    with chart:
-        st.subheader("Time to route · Live cases only")
-        values = time_to_route(cases)
-        if values:
-            plot = alt.Chart(alt.Data(values=values)).mark_bar(color="#507957", cornerRadiusEnd=3).encode(
-                x=alt.X("Minutes to route:Q", title="Minutes to first confirmed assignment"),
-                y=alt.Y("Case ID:N", title=None, sort="-x", axis=alt.Axis(labelLimit=110)),
-                tooltip=["Case ID:N", "Team:N", alt.Tooltip("Minutes to route:Q", format=".2f")],
-            ).properties(height=max(180, min(360, len(values) * 30)))
-            st.altair_chart(plot)
-        else:
-            st.info("No valid first-assignment timing in this selection.")
-        st.caption("Original complaint receipt → first confirmed send. Updates do not restart the clock; missing or invalid timing is omitted.")
-    with activity:
-        with st.container(key="activity_feed"):
-            st.subheader("Recent activity")
-            events = recent_activity(cases)
-            for event in events:
-                when = parsed_time(event["time"]).astimezone(EASTERN).strftime("%b %d, %Y · %I:%M %p %Z")
-                label = f"{when} · {event['Event']}\n{event['Case ID']} · {event['Team']}"
-                st.button(label, key="activity_" + event["key"], on_click=select_event,
-                          args=(event["Case ID"],), width="stretch")
-            if not events:
-                st.info("No recorded activity in this selection.")
-            st.caption("Five latest saved receipt/send events. Select an event to open its case.")
+
+def step_page(delta):
+    st.session_state.queue_page = max(1, st.session_state.get("queue_page", 1) + delta)
+
+
+def render_activity(cases):
+    with st.container(key="activity_feed"):
+        st.subheader("Recent activity")
+        events = recent_activity(cases)
+        for event in events:
+            when = parsed_time(event["time"]).astimezone(EASTERN).strftime("%b %d, %Y · %I:%M %p %Z")
+            label = f"{when} · {event['Event']}\n{event['Case ID']} · {event['Team']} · {event['Source']}"
+            st.button(label, key="activity_" + event["key"], on_click=select_event,
+                      args=(event["Case key"],), width="stretch")
+        if not events:
+            st.info("No recorded activity in this selection.")
+        st.caption("Five latest saved receipt/send events. Select an event to open its case.")
 
 
 def render_card(category, label, count, icon):
@@ -144,51 +144,108 @@ def render_card(category, label, count, icon):
         st.button(f"{label}: {count}", key="choose_" + key, on_click=choose_category, args=(category,), width="stretch")
 
 
-def render_table(cases, total):
-    rows = []
-    for case in cases:
-        category = complaint_category(case)
-        badge = {"Credit Card": "credit", "Loan": "loan", "Banking": "banking"}.get(category, "other")
-        rows.append(f'<tr><td class="case-reference">{text(case["Case ID"])}</td><td>{text(complaint_subject(case))}</td><td>{text(case.get("Source", "Live"))}</td>'
-                    f'<td><span class="badge {badge}">{text(category)}</span></td>'
-                    f'<td><span class="badge {"routed" if routing_label(case) == "Routed" else "pending"}" title="{text(case["Reason"])}">{text(routing_label(case))}</span></td></tr>')
-    st.markdown('<table class="complaint-table"><thead><tr><th>Case ID</th><th>Email subject</th><th>Source</th><th>Classification</th><th>Routing status</th></tr></thead>'
-                '<tbody>' + ''.join(rows) + '</tbody></table>'
-                f'<div class="table-count">Showing {len(cases)} of {total} complaints</div>', unsafe_allow_html=True)
+def render_queue(cases, total, filters):
+    pages = max(1, (len(cases) + PAGE_SIZE - 1) // PAGE_SIZE)
+    if st.session_state.get("queue_filters") != filters:
+        st.session_state.queue_page = 1
+        st.session_state.queue_filters = filters
+    page = min(pages, max(1, st.session_state.get("queue_page", 1)))
+    st.session_state.queue_page = page
+    previous, indicator, following = st.columns([1, 2, 1])
+    previous.button("Previous", key="previous_page", disabled=page == 1, on_click=step_page, args=(-1,))
+    indicator.caption(f"Page {page} of {pages}")
+    following.button("Next", key="next_page", disabled=page == pages, on_click=step_page, args=(1,))
+    offset = (page - 1) * PAGE_SIZE
+    visible = cases[offset:offset + PAGE_SIZE]
+    for case in visible:
+        key = case_key(case)
+        with st.container(key="queue_case_" + key, border=True):
+            st.button(case["Case ID"], key="open_" + key, on_click=select_event, args=(key,), width="stretch",
+                      type="primary" if key == st.session_state.get("selected_case") else "secondary")
+            st.markdown(f"<strong>{text(complaint_subject(case))}</strong>", unsafe_allow_html=True)
+            st.caption(f"{source_label(case)} · {complaint_category(case)} · {case['Team']} · {routing_label(case)}")
+    if not visible:
+        st.info("No complaints match these filters.")
+    st.markdown(f'<div class="table-count">Showing {len(cases)} of {total} complaints' +
+                (f' · Rows {offset + 1}–{offset + len(visible)}' if visible else '') + '</div>', unsafe_allow_html=True)
 
 
-@st.fragment(run_every=15)
-def dashboard():
-    manual = st.session_state.pop("dashboard_force_read", False)
-    now = time.monotonic()
-    if manual or "dashboard_last_attempt" not in st.session_state or now - st.session_state.dashboard_last_attempt >= 14:
-        st.session_state.dashboard_last_attempt = now
-        try:
-            st.session_state.dashboard_data = load_dashboard()
-            st.session_state.dashboard_error = ""
-        except Exception as error:
-            if isinstance(error, DashboardReadError):
-                detail = str(error)
-            else:
-                status = getattr(getattr(error, "resp", None), "status", None)
-                detail = f"HTTP {status}" if status else type(error).__name__
-            st.session_state.dashboard_error = f"Sheets read failed: {detail}. Check local configuration and existing Sheets authorization."
-    if st.session_state.get("dashboard_error"):
-        st.error(st.session_state.dashboard_error)
-        if st.session_state.get("dashboard_data"):
-            st.warning("Showing the last successful snapshot. It may be out of date.")
-    data = st.session_state.get("dashboard_data")
-    if data is None:
-        st.info("No successful Sheets read yet. A read error is not an empty workbook.")
-        st.button("Refresh", key="refresh", on_click=request_refresh, help="Read saved Sheets data only")
+PLAN_HEADING = re.compile(
+    r"(?im)^ *(What the evidence supports|What remains unverified|Read-only synthetic lookup evidence|"
+    r"Actions the team can take now|What to verify|Only if the issue is confirmed after verification|"
+    r"Draft customer reply[^:\n]*|Preventive recommendation|Cited record IDs) *: *"
+)
+
+
+def render_plan(plan):
+    matches = list(PLAN_HEADING.finditer(plan))
+    if not matches:
+        st.text(plan)
         return
+    if plan[:matches[0].start()].strip():
+        st.text(plan[:matches[0].start()].strip())
+    for i, match in enumerate(matches):
+        if match.group(1).casefold() == "read-only synthetic lookup evidence":
+            continue  # Full lookup evidence is available in the collapsed history.
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(plan)
+        st.markdown("<strong>" + text(match.group(1)) + "</strong>", unsafe_allow_html=True)
+        st.text(plan[match.end():end].strip() or "Not recorded")
+
+
+def recorded(value):
+    return redact_addresses(value) if value not in (None, "", "Not classified", "Unassigned") else "Not recorded"
+
+
+def render_case_detail(case):
+    with st.container(key="case_detail"):
+        st.subheader("Case detail")
+        if case is None:
+            st.info("Select a case ID to view its saved details.")
+            return
+        st.text(case["Case ID"])
+        st.caption("Source: " + source_label(case))
+        st.text(f"Classification: {complaint_category(case)} · Receiving team: {recorded(case.get('Team'))}")
+        st.text(f"Product: {recorded(case.get('Product'))}")
+        st.text(f"Issue: {recorded(case.get('Issue'))}")
+        st.text(f"Case status: {recorded(case.get('Case status'))}")
+        st.text(f"Routing status: {recorded(case.get('Status'))} · {recorded(case.get('Reason'))}")
+        if routing_label(case) == "Update pending":
+            st.info("Update pending: a newer follow-up is waiting. Earlier confirmed delivery remains in history.")
+        st.markdown("**Summary**")
+        st.text(recorded(case.get("Summary")))
+        st.markdown("**Triage**")
+        for label in ("Severity", "Potential Compliance Risk", "Review Required"):
+            st.text(f"{label}: {recorded(case.get(label))}")
+        st.markdown("**Agent 3 resolution steps**")
+        st.caption("Draft · Requires human review.")
+        plan = redact_addresses(case.get("Draft Resolution Plan") or "")
+        render_plan(plan if plan.strip() else "Not recorded")
+        st.text("Cited record IDs: " + recorded(case.get("Cited Record IDs")))
+        if plan.strip() and not case.get("Plan current"):
+            st.info("Coverage of the latest linked messages by this saved draft could not be verified.")
+        with st.expander("Evidence and assignment history", expanded=False):
+            st.markdown("**Supporting evidence**")
+            st.text(recorded(case.get("Evidence")))
+            st.caption("Evidence Gmail message ID: " + recorded(case.get("Evidence Message ID")))
+            st.text("Triage rationale: " + recorded(case.get("Triage Reason")))
+            st.text("Lookup status: " + recorded(case.get("Lookup Status")))
+            st.text(recorded(case.get("Lookup Evidence")))
+            st.markdown(f"**Linked emails · {len(case['emails'])} messages → one case ID**")
+            st.dataframe(safe_rows(case["emails"], ["Gmail Message ID", "Received Time", "Subject", "Intake Decision"]), hide_index=True, width="stretch")
+            st.markdown("**Team assignment history**")
+            st.dataframe(safe_rows(case["assignments"], ["Team", "Delivery Status", "Sent Time", "Gmail Sent-Message ID", "Classified Message IDs", "Reason"]), hide_index=True, width="stretch")
+            confirmed = case["confirmed"][-1] if case["confirmed"] else None
+            st.caption("Latest confirmed send time: " + confirmed["Sent Time"] if confirmed else "Not recorded")
+
+
+def render_complaints(data):
     if "complaint_category" not in st.session_state:
         st.session_state.complaint_category = "All"
+    st.button("Clear filters", key="clear_filters", on_click=clear_filters)
     dates_column, case_status_column = st.columns([2, 1])
     dates = dates_column.date_input("Original complaint date · Eastern", value=(), format="MM/DD/YYYY", key="complaint_dates")
     case_status = case_status_column.selectbox("Case status", ["All", "Open", "Resolved"], key="case_status_filter")
-    start = dates[0] if dates else None
-    end = dates[-1] if dates else None
+    start, end = (dates[0], dates[-1]) if dates else (None, None)
     scoped = filter_case_scope(data.cases, start, end, case_status)
     counts = category_counts(scoped)
     for pair in (("All", "Total complaints", "◈", "Credit Card", "Credit Card", "▣"),
@@ -208,53 +265,70 @@ def dashboard():
         with heading:
             st.subheader("Classified complaints")
         with refresh:
-            st.button("Refresh", key="refresh", on_click=request_refresh, help="Read saved Sheets data only")
+            st.button("Refresh", key="refresh", on_click=request_refresh, help="Check the shared snapshot; Sheets reads are limited to once per minute")
         search = st.text_input("Search complaints", placeholder="Search by case ID or email subject…", key="complaint_search")
         category = st.selectbox("Category", ["All", "Credit Card", "Loan", "Banking"], key="complaint_category")
-        cases = filter_complaints(scoped, category, search)
-        render_table(cases, counts["All"])
-        render_activity_and_chart(cases)
-        options = [case["Case ID"] for case in cases]
-        if st.session_state.get("selected_case") not in options:
-            st.session_state.selected_case = None
-        selected = st.selectbox("Open case detail", options, index=None, placeholder="Select a case to view its emails and routing…", key="selected_case")
-    if selected:
-        case = next(case for case in cases if case["Case ID"] == selected)
-        with st.container(key="case_detail"):
-            st.subheader("Case detail")
-            st.text(case["Case ID"])
-            st.text(f"Classification: {complaint_category(case)} · Receiving team: {case['Team']}")
-            st.text(f"Case status: {case['Case status']}")
-            if routing_label(case) == "Update pending":
-                st.info("Update pending: a newer follow-up is waiting. Earlier confirmed delivery remains in history.")
-            st.text(f"Routing status: {case['Status']} · {redact_addresses(case['Reason'])}")
-            confirmed = case["confirmed"][-1] if case["confirmed"] else None
-            st.caption("Latest confirmed send time: " + (confirmed.get("Sent Time") or "Not recorded") if confirmed else "No confirmed team delivery yet.")
-            st.markdown("**Agent 2 summary**")
-            st.text(redact_addresses(case["Summary"]) or "Not classified yet.")
-            st.markdown("**Supporting evidence**")
-            st.text(redact_addresses(case["Evidence"]) or "No evidence saved yet.")
-            st.caption("Evidence Gmail message ID: " + (case["Evidence Message ID"] or "Not recorded"))
-            if case["Status"] == "Awaiting classification" and case["Summary"]:
-                st.info("The saved summary predates a newer linked email awaiting classification.")
-            st.markdown(f"**Linked emails · {len(case['emails'])} messages → one case ID**")
-            st.dataframe(safe_rows(case["emails"], ["Gmail Message ID", "Received Time", "Subject", "Intake Decision"]), hide_index=True, width="stretch")
-            st.markdown("**Team assignment history**")
-            if case["assignments"]:
-                st.dataframe(safe_rows(case["assignments"], ["Team", "Delivery Status", "Sent Time", "Gmail Sent-Message ID", "Classified Message IDs", "Reason"]), hide_index=True, width="stretch")
-            else:
-                st.info("No saved assignment attempts for this case.")
+        team_col, status_col, source_col = st.columns(3)
+        team = team_col.selectbox("Team", ["All teams", *TEAMS.values(), "Unassigned"], key="routing_team")
+        status = status_col.selectbox("Routing status", ["All statuses", *STATUSES], key="routing_status")
+        source = source_col.selectbox("Source", ["All sources", "Live", "Synthetic demo"], key="source_filter")
+        cases = filter_cases(filter_complaints(scoped, category, search), team, status)
+        cases = [case for case in cases if source == "All sources" or source_label(case) == source]
+        filters = (str(dates), case_status, search, category, team, status, source)
+        render_queue(cases, counts["All"], filters)
+        render_activity(cases)
+    selected = st.session_state.get("selected_case")
+    render_case_detail(next((case for case in cases if case_key(case) == selected), None))
     with st.expander("Team routing overview"):
-        st.caption("Workbook totals below; the case queue respects the date and case-status filters.")
+        st.caption("Combined workbook totals; team case counts respect the date and case-status scope.")
         for column, (label, value) in zip(st.columns(4), data.metrics.items()):
             column.metric(label, value)
-        for column, (team, count) in zip(st.columns(3), data.team_counts.items()):
-            column.metric(team, count)
-        team = st.selectbox("Team", ["All teams", *TEAMS.values(), "Unassigned"], key="routing_team")
-        status = st.selectbox("Routing status", ["All statuses", *STATUSES], key="routing_status")
-        queue = filter_cases(scoped, team, status)
-        st.dataframe(safe_rows(queue, ["Case ID", "Product", "Issue", "Summary", "Team", "Latest activity", "Status", "Reason"]), hide_index=True, width="stretch")
-        st.caption("Confirmed assignment counts use unique case IDs, not update-email counts.")
+        queue_counts = team_case_counts(scoped)
+        for column, assigned_team in zip(st.columns(3), TEAMS.values()):
+            column.metric(assigned_team, queue_counts[assigned_team])
+        st.caption(f"Unassigned: {queue_counts['Unassigned']} · Confirmed assignments by team: " +
+                   " · ".join(f"{assigned_team}: {count}" for assigned_team, count in data.team_counts.items()))
+        st.dataframe(safe_rows(cases, ["Case ID", "Source", "Product", "Issue", "Summary", "Team", "Latest activity", "Status", "Reason"]), hide_index=True, width="stretch")
+
+
+def render_routing(cases):
+    st.subheader("Latest live case’s first confirmed team send")
+    result = latest_live_route(cases)
+    if result is None:
+        st.info("Not recorded")
+        return
+    st.text("Case ID: " + result["Case ID"])
+    st.text("Assigned team: " + result["Team"])
+    st.text("Original receipt: " + result["Received Time"])
+    st.text("First confirmed team send: " + result["Sent Time"])
+    st.metric("Elapsed time from receipt", f"{result['Minutes to route']:.2f} min")
+    st.caption("Live cases only. Uses each case’s first confirmed assignment; synthetic cases and follow-up sends are excluded.")
+
+
+@st.cache_resource
+def shared_refresh():
+    return DashboardRefresh()
+
+
+@st.fragment(run_every=15)
+def dashboard():
+    st.session_state.pop("dashboard_force_read", False)  # Refresh never bypasses the shared quota limit.
+    data, error = shared_refresh().read(load_dashboard)
+    if error:
+        st.error(error)
+        if data is not None:
+            st.warning("Showing the last successful snapshot. It may be out of date.")
+    if data is None:
+        st.info("No successful Sheets read yet. A read error is not an empty workbook.")
+        st.button("Refresh", key="refresh", on_click=request_refresh, help="Check the shared snapshot")
+        return
+    if getattr(data, "source_counts", {}):
+        st.caption("Workbook sources · " + " · ".join(f"{label}: {count} cases" for label, count in data.source_counts.items()))
+    complaints, routing = st.tabs(["Complaints", "Routing activity"])
+    with complaints:
+        render_complaints(data)
+    with routing:
+        render_routing(data.cases)
     st.caption(f"Last successful data refresh: {data.refreshed_at} · Read-only Google Sheets view")
     st.caption(f"Last recorded activity: {data.last_activity or 'None recorded'} · No worker heartbeat is available.")
 
