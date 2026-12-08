@@ -946,40 +946,18 @@ remain local and uncommitted.
    queue. An earlier delivery remains visible in history while the current case
    waits for classification or routing. The dashboard itself never advances it.
 
-The collapsed **Team routing overview** retains the emails/follow-ups/confirmed
-assignment metrics, all three team counts (including zero), and the team/status
-queue filters without crowding the main screen. Refresh and filtering remain
-read-only; styling uses escaped saved text, not generated content or model calls.
+The **Complaints** tab shows five cases per page. Search or filter by team,
+source, product, case status, routing status, or original complaint date.
+Dates use Eastern time. Selecting a case ID opens its team, routing status,
+summary, triage, and saved resolution plan with cited record IDs when available.
+Evidence and assignment history are expandable. The recent activity list
+links to cases inside the current filter scope.
 
-**Date and case-status filters:** select a day/range using the original complaint
-date picker, or clear it for all dates. Receipt timestamps are converted to
-`America/New_York` before inclusive calendar-date comparison, including daylight
-saving time. Follow-up dates never move a case into a new date bucket. Saved
-`Status` values Closed/Resolved map to Resolved; other workflow values map to
-Open. This is separate from delivery status and is not inferred from summaries.
-The selected dates and case status apply to cards, table, status strip, and chart
-and are preserved across manual/15-second refreshes. The chart/feed also respect
-the category and search selections. The collapsed routing queue also respects
-the date/case-status scope; its aggregate workbook metrics remain labeled
-workbook-level diagnostics.
-
-The compact strip separates **Case status** (Open, Resolved) from **Routing**
-(Awaiting routing, Routed, Needs review), counting unique permanent IDs. Awaiting
-routing includes unclassified cases, unsent classifications, and pending updates;
-Needs review includes uncertain delivery. A new follow-up is still one existing
-case. The table displays **Update pending** when a previously delivered case has
-a newer linked version awaiting classification or delivery. Earlier confirmation
-stays in the case history; it never makes the new version appear Routed.
-
-Below the table, **Time to route** shows minutes from the original complaint's
-receipt to its first confirmed assignment, with exact case IDs and team names
-in chart tooltips. Follow-up update emails do not restart this timer. Cases
-without valid receipt/confirmation times or with negative timing are omitted.
-**Recent activity** lists the five newest saved complaint/follow-up receipt and
-confirmed-assignment events, newest first, using Eastern timestamp labels. It
-does not invent classification/resolution timestamps that Sheets does not store.
-Click an event to open its case without changing the active filters. The panels
-sit beside each other on desktop and stack on narrow screens.
+The **Routing activity** tab shows a single timing result, the most recent
+first confirmed assignment for a live case with valid timestamps. It measures
+elapsed time from original complaint receipt to the first confirmed team
+email. Synthetic cases and follow-up update emails are excluded from this
+timing result. The worker's saved timestamps remain available in case history.
 
 Full email bodies, sender addresses, and assignment recipient columns are not
 included in the dashboard projection. Visible summaries, subjects, evidence,
@@ -1013,18 +991,22 @@ delivery still contributes to the confirmed-delivery metrics. History preserves
 all attempts and updates.
 
 The main view is a [Streamlit fragment](https://docs.streamlit.io/develop/api-reference/execution-flow/st.fragment)
-that refreshes approximately every 15 seconds while the browser session is active.
-**Refresh** reads immediately. Filter/selection interactions reuse the current
-snapshot until the next refresh is due. The app shows the **last successful
-data refresh** separately from **Last recorded activity**, derived from saved
-received/activity/sent timestamps (displayed as ISO timestamps with UTC offsets).
+that checks for a newer snapshot approximately every 15 seconds while the
+browser session is active. The app shares a snapshot across sessions in the
+same server process and reads Sheets at most once per minute. Each workbook
+uses one metadata request and one batched tab read. **Refresh** checks for a
+newer snapshot within the same limit.
 
-The current worker persists no heartbeat or cycle-event table. The dashboard
-therefore does **not** claim it is Running; case/email activity is not a worker
-heartbeat. On a Sheets read error, an error banner appears and the last good
-snapshot remains visible with a stale-data warning. Before any successful read,
-the app shows no metrics instead of presenting a failed read as an empty workbook.
-An initialized, successfully read empty workbook correctly shows zero counts.
+The app shows the **last successful data refresh** separately from
+**Last recorded activity**, which uses saved case and assignment timestamps.
+After HTTP 429, the dashboard shows the last successful snapshot when available
+and waits before retrying. Repeated rate limits increase the wait up to five
+minutes. Until the first successful read, the dashboard shows a waiting message
+instead of reporting zero cases. An initialized workbook with no cases still
+shows zero counts.
+
+The worker persists no heartbeat or cycle-event table. The dashboard reports
+saved case and assignment activity.
 
 ### Dashboard verification
 
