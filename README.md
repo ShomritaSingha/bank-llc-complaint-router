@@ -1013,18 +1013,22 @@ delivery still contributes to the confirmed-delivery metrics. History preserves
 all attempts and updates.
 
 The main view is a [Streamlit fragment](https://docs.streamlit.io/develop/api-reference/execution-flow/st.fragment)
-that refreshes approximately every 15 seconds while the browser session is active.
-**Refresh** reads immediately. Filter/selection interactions reuse the current
-snapshot until the next refresh is due. The app shows the **last successful
-data refresh** separately from **Last recorded activity**, derived from saved
-received/activity/sent timestamps (displayed as ISO timestamps with UTC offsets).
+that checks for a newer snapshot approximately every 15 seconds while the
+browser session is active. The app shares a snapshot across sessions in the
+same server process and reads Sheets at most once per minute. Each workbook
+uses one metadata request and one batched tab read. **Refresh** checks for a
+newer snapshot within the same limit.
 
-The current worker persists no heartbeat or cycle-event table. The dashboard
-therefore does **not** claim it is Running; case/email activity is not a worker
-heartbeat. On a Sheets read error, an error banner appears and the last good
-snapshot remains visible with a stale-data warning. Before any successful read,
-the app shows no metrics instead of presenting a failed read as an empty workbook.
-An initialized, successfully read empty workbook correctly shows zero counts.
+The app shows the **last successful data refresh** separately from
+**Last recorded activity**, which uses saved case and assignment timestamps.
+After HTTP 429, the dashboard shows the last successful snapshot when available
+and waits before retrying. Repeated rate limits increase the wait up to five
+minutes. Until the first successful read, the dashboard shows a waiting message
+instead of reporting zero cases. An initialized workbook with no cases still
+shows zero counts.
+
+The worker persists no heartbeat or cycle-event table. The dashboard reports
+saved case and assignment activity.
 
 ### Dashboard verification
 

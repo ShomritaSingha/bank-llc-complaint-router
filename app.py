@@ -2,12 +2,11 @@
 
 from html import escape
 import re
-import time
 
 import streamlit as st
 
 from complaint_router.dashboard import (
-    DashboardReadError, STATUSES, category_counts, complaint_category, complaint_subject,
+    DashboardRefresh, STATUSES, category_counts, complaint_category, complaint_subject,
     filter_cases, filter_complaints, load_dashboard, redact_addresses,
     EASTERN, filter_case_scope, parsed_time, recent_activity, routing_label,
 )
@@ -79,10 +78,6 @@ def safe_rows(rows, columns):
 
 def choose_category(category):
     st.session_state.complaint_category = category
-
-
-def request_refresh():
-    st.session_state.dashboard_force_read = True
 
 
 def select_event(case_id):
@@ -259,30 +254,21 @@ def render_case_detail(case):
             st.caption("No saved assignment attempts for this case.")
 
 
+@st.cache_resource
+def shared_refresh():
+    return DashboardRefresh()
+
+
 @st.fragment(run_every=15)
 def dashboard():
-    manual = st.session_state.pop("dashboard_force_read", False)
-    now = time.monotonic()
-    if manual or "dashboard_last_attempt" not in st.session_state or now - st.session_state.dashboard_last_attempt >= 14:
-        st.session_state.dashboard_last_attempt = now
-        try:
-            st.session_state.dashboard_data = load_dashboard()
-            st.session_state.dashboard_error = ""
-        except Exception as error:
-            if isinstance(error, DashboardReadError):
-                detail = str(error)
-            else:
-                status = getattr(getattr(error, "resp", None), "status", None)
-                detail = f"HTTP {status}" if status else type(error).__name__
-            st.session_state.dashboard_error = f"Sheets read failed: {detail}. Check local configuration and existing Sheets authorization."
-    if st.session_state.get("dashboard_error"):
-        st.error(st.session_state.dashboard_error)
-        if st.session_state.get("dashboard_data"):
-            st.warning("Showing the last successful snapshot. It may be out of date.")
-    data = st.session_state.get("dashboard_data")
+    data, error = shared_refresh().read(load_dashboard)
+    if error:
+        st.warning(error)
+        if data is not None:
+            st.caption("Showing the last successful snapshot.")
     if data is None:
-        st.info("No successful Sheets read yet. A read error is not an empty workbook.")
-        st.button("Refresh", key="refresh", on_click=request_refresh, help="Read saved Sheets data only")
+        st.info("Waiting for the first successful Sheets read.")
+        st.button("Refresh", key="refresh", help="Check for a newer snapshot. Reads are shared and rate-limited.")
         return
     if "complaint_category" not in st.session_state:
         st.session_state.complaint_category = "All"
@@ -317,7 +303,7 @@ def dashboard():
         with queue, st.container(key="complaints_panel"):
             heading, refresh = st.columns([3, 1])
             heading.subheader("Case queue")
-            refresh.button("Refresh", key="refresh", on_click=request_refresh, help="Read saved Sheets data only")
+            refresh.button("Refresh", key="refresh", help="Check for a newer snapshot. Reads are shared and rate-limited.")
             search = st.text_input("Search complaints", placeholder="Case ID or email subject", key="complaint_search")
             category_col, team_col, source_col = st.columns(3)
             category = category_col.selectbox("Category", ["All", "Credit Card", "Loan", "Banking"], key="complaint_category")

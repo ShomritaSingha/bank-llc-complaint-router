@@ -40,6 +40,12 @@ class FakeSheets:
             value = {"sheets": [{"properties": deepcopy(tab["properties"])} for tab in self.tabs.values()]}
         return Mock(execute=Mock(return_value=value))
 
+    def batchGet(self, **kwargs):
+        ranges = kwargs["ranges"]
+        return Mock(execute=Mock(return_value={"valueRanges": [
+            {"values": deepcopy(self.tabs[title[1:-1].replace("''", "'")]["rows"])} for title in ranges
+        ]}))
+
     def batchUpdate(self, **kwargs):
         def execute():
             requests = kwargs["body"]["requests"]

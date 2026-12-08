@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from threading import Lock
+from time import monotonic
 from zoneinfo import ZoneInfo
 import json
 import re
@@ -121,6 +123,43 @@ def filter_complaints(cases, category="All", search=""):
 
 class DashboardReadError(Exception):
     """A safe setup/data error suitable for display without raw API responses."""
+
+
+class DashboardRefresh:
+    """Share a rate-limited, read-only snapshot across dashboard sessions."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._data = None
+        self._error = ""
+        self._next_read = 0.0
+        self._retry_delay = 60
+
+    def read(self, loader):
+        with self._lock:
+            if monotonic() < self._next_read:
+                return self._data, self._error
+
+            delay = 60
+            try:
+                self._data = loader()
+            except Exception as error:
+                status = getattr(getattr(error, "resp", None), "status", None)
+                if status == 429:
+                    delay = self._retry_delay
+                    self._retry_delay = min(delay * 2, 300)
+                    self._error = f"Google Sheets is rate-limiting reads (HTTP 429). Retrying in about {delay} seconds."
+                elif isinstance(error, DashboardReadError):
+                    self._error = f"Sheets read failed: {error}"
+                else:
+                    detail = f"HTTP {status}" if status else type(error).__name__
+                    self._error = f"Sheets read failed: {detail}. Check the app's Sheets connection."
+            else:
+                self._error = ""
+                self._retry_delay = 60
+
+            self._next_read = monotonic() + delay
+            return self._data, self._error
 
 
 def parsed_time(value):
@@ -270,8 +309,9 @@ def read_dashboard(service, workbook):
                         "Sent Time", "Reason", "Notification ID", "Is Update", "Product", "Issue Type", "Agent 2 Summary"),
     }
     tables = {}
+    titles = {}
     missing_assignments = False
-    for requested, names in specs.items():
+    for requested in specs:
         matches = [title for title in properties if normalized(title) == normalized(requested)]
         if len(matches) != 1:
             if not matches and requested == "Assignments":
@@ -279,8 +319,17 @@ def read_dashboard(service, workbook):
                 missing_assignments = True
                 continue
             raise DashboardReadError(f"{requested} tab is missing or ambiguous in the configured workbook.")
-        actual = matches[0]
-        rows = store.rows(actual, properties[actual])
+        titles[requested] = matches[0]
+
+    ranges = ["'" + title.replace("'", "''") + "'" for title in titles.values()]
+    result = store.api.values().batchGet(
+        spreadsheetId=workbook, ranges=ranges, valueRenderOption="FORMULA",
+    ).execute().get("valueRanges", [])
+    if len(result) != len(titles):
+        raise DashboardReadError("Sheets returned an incomplete batch for the configured workbook.")
+    for requested, value_range in zip(titles, result):
+        names = specs[requested]
+        rows = value_range.get("values", [])
         if not rows:
             raise DashboardReadError(f"{requested} has no headers; complete setup separately.")
         headers = [normalized(name) for name in rows[0]]

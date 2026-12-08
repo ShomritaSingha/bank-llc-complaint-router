@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 from complaint_router.dashboard import (
     AWAITING, PENDING, REVIEW, ROUTED, UNCERTAIN, DashboardReadError,
-    build_dashboard, combine_dashboard_data, filter_cases, load_dashboard, read_dashboard, redact_addresses,
+    DashboardRefresh, build_dashboard, combine_dashboard_data, filter_cases, load_dashboard, read_dashboard, redact_addresses,
     category_counts, complaint_category, complaint_subject, filter_complaints,
     filter_case_scope, recent_activity, routing_label, status_counts, time_to_route,
 )
@@ -152,6 +152,46 @@ def fake_workbook():
 
 
 class ReadOnlyTests(unittest.TestCase):
+    def setUp(self):
+        from streamlit import cache_resource
+
+        cache_resource.clear()
+        self.addCleanup(cache_resource.clear)
+
+    def test_dashboard_batches_tab_reads(self):
+        api = fake_workbook()
+        with patch.object(api, "get", wraps=api.get) as metadata, \
+             patch.object(api, "batchGet", wraps=api.batchGet) as batch:
+            read_dashboard(api, "live")
+        self.assertEqual(metadata.call_count, 1)
+        self.assertEqual(batch.call_count, 1)
+        self.assertEqual(len(batch.call_args.kwargs["ranges"]), 3)
+        self.assertEqual(api.writes, [])
+
+    def test_shared_refresh_backs_off_on_429_and_recovers(self):
+        error = OSError("private response")
+        error.resp = Mock(status=429)
+        saved, recovered = object(), object()
+        loader = Mock(side_effect=[saved, error, error, recovered])
+        refresh = DashboardRefresh()
+        with patch("complaint_router.dashboard.monotonic", return_value=100) as now:
+            self.assertEqual(refresh.read(loader), (saved, ""))
+            now.return_value = 160
+            data, warning = refresh.read(loader)
+            self.assertIs(data, saved)
+            self.assertIn("HTTP 429", warning)
+            self.assertNotIn("private response", warning)
+            now.return_value = 219
+            self.assertEqual(refresh.read(loader), (saved, warning))
+            self.assertEqual(loader.call_count, 2)
+            now.return_value = 220
+            self.assertIn("120 seconds", refresh.read(loader)[1])
+            now.return_value = 339
+            self.assertIs(refresh.read(loader)[0], saved)
+            self.assertEqual(loader.call_count, 3)
+            now.return_value = 340
+            self.assertEqual(refresh.read(loader), (recovered, ""))
+
     def test_refresh_reads_only_and_discards_body_and_personal_columns(self):
         api = fake_workbook()
         before = deepcopy(api.tabs)
@@ -200,28 +240,31 @@ class ReadOnlyTests(unittest.TestCase):
         api = fake_workbook()
         loader = Mock(side_effect=lambda: read_dashboard(api, "fictional-dashboard-workbook"))
         with patch("complaint_router.dashboard.load_dashboard", loader), \
+             patch("complaint_router.dashboard.monotonic", return_value=100) as now, \
              patch("complaint_router.gmail_sender.connect", side_effect=AssertionError("no send auth")), \
              patch("groq.Groq", side_effect=AssertionError("no Groq")):
-            app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py")).run(timeout=20)
+            path = str(Path(__file__).resolve().parents[1] / "app.py")
+            app = AppTest.from_file(path).run(timeout=20)
+            other_session = AppTest.from_file(path).run(timeout=20)
             self.assertFalse(app.exception)
             self.assertEqual(len(app.metric), 7)
+            self.assertEqual(len(other_session.metric), 7)
             self.assertNotIn("Running", " ".join(element.value for element in app.caption))
             app.selectbox(key="routing_team").select("Loan Servicing").run()
             self.assertFalse(app.exception)
-            self.assertEqual(loader.call_count, 1)
             app.selectbox(key="routing_team").select("All teams").run()
             app.button(key="refresh").click().run()
-            self.assertEqual(loader.call_count, 2)
-            app.session_state["dashboard_last_attempt"] = -1000
+            self.assertEqual(loader.call_count, 1)
+            now.return_value = 160
             app.run()
-            self.assertEqual(loader.call_count, 3)
-            prior = app.session_state["dashboard_data"].refreshed_at
+            self.assertEqual(loader.call_count, 2)
+            prior = next(element.value for element in app.caption if "Last successful data refresh" in element.value)
             loader.side_effect = OSError("fictional private API response")
+            now.return_value = 220
             app.button(key="refresh").click().run()
-            self.assertTrue(app.error)
-            self.assertEqual(app.session_state["dashboard_data"].refreshed_at, prior)
-            self.assertNotIn("fictional private API response", app.error[0].value)
             self.assertTrue(app.warning)
+            self.assertIn(prior, [element.value for element in app.caption])
+            self.assertNotIn("fictional private API response", app.warning[0].value)
         self.assertEqual(api.writes, [])
 
     def test_queue_pages_combined_data_and_opens_saved_resolution(self):
@@ -266,9 +309,9 @@ class ReadOnlyTests(unittest.TestCase):
         with patch("complaint_router.dashboard.load_dashboard", side_effect=OSError("fictional unavailable Sheets")):
             app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py")).run(timeout=20)
         self.assertFalse(app.exception)
-        self.assertTrue(app.error)
+        self.assertTrue(app.warning)
         self.assertEqual(len(app.metric), 0)
-        self.assertNotIn("fictional unavailable Sheets", app.error[0].value)
+        self.assertNotIn("fictional unavailable Sheets", app.warning[0].value)
 
     def test_cards_dropdown_search_and_refresh_preserve_state_without_side_effects(self):
         from streamlit.testing.v1 import AppTest
