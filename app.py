@@ -108,7 +108,7 @@ def render_activity_and_chart(cases):
 
     chart, activity = st.columns([1, 1], gap="large")
     with chart:
-        st.subheader("Time to route")
+        st.subheader("Time to route · Live cases only")
         values = time_to_route(cases)
         if values:
             plot = alt.Chart(alt.Data(values=values)).mark_bar(color="#507957", cornerRadiusEnd=3).encode(
@@ -149,10 +149,10 @@ def render_table(cases, total):
     for case in cases:
         category = complaint_category(case)
         badge = {"Credit Card": "credit", "Loan": "loan", "Banking": "banking"}.get(category, "other")
-        rows.append(f'<tr><td class="case-reference">{text(case["Case ID"])}</td><td>{text(complaint_subject(case))}</td>'
+        rows.append(f'<tr><td class="case-reference">{text(case["Case ID"])}</td><td>{text(complaint_subject(case))}</td><td>{text(case.get("Source", "Live"))}</td>'
                     f'<td><span class="badge {badge}">{text(category)}</span></td>'
                     f'<td><span class="badge {"routed" if routing_label(case) == "Routed" else "pending"}" title="{text(case["Reason"])}">{text(routing_label(case))}</span></td></tr>')
-    st.markdown('<table class="complaint-table"><thead><tr><th>Case ID</th><th>Email subject</th><th>Classification</th><th>Routing status</th></tr></thead>'
+    st.markdown('<table class="complaint-table"><thead><tr><th>Case ID</th><th>Email subject</th><th>Source</th><th>Classification</th><th>Routing status</th></tr></thead>'
                 '<tbody>' + ''.join(rows) + '</tbody></table>'
                 f'<div class="table-count">Showing {len(cases)} of {total} complaints</div>', unsafe_allow_html=True)
 

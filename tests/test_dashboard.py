@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 from complaint_router.dashboard import (
     AWAITING, PENDING, REVIEW, ROUTED, UNCERTAIN, DashboardReadError,
-    build_dashboard, filter_cases, load_dashboard, read_dashboard, redact_addresses,
+    build_dashboard, combine_dashboard_data, filter_cases, load_dashboard, read_dashboard, redact_addresses,
     category_counts, complaint_category, complaint_subject, filter_complaints,
     filter_case_scope, recent_activity, routing_label, status_counts, time_to_route,
 )
@@ -39,6 +39,19 @@ def fixtures():
 
 
 class ProjectionTests(unittest.TestCase):
+    def test_combined_counts_exclude_synthetic_timing(self):
+        live = build_dashboard(*fixtures(), workbook="live")
+        demo_id = "CASE-DEMO-1"
+        demo = build_dashboard(
+            [email(case_id=demo_id)], [case(case_id=demo_id)],
+            [{**assignment(), "Case ID": demo_id}], workbook="demo",
+        )
+        combined = combine_dashboard_data(live, demo)
+        self.assertEqual(combined.metrics["Unique cases"], 2)
+        self.assertEqual(combined.team_counts["Card Services"], 2)
+        self.assertEqual([item["Source"] for item in combined.cases], ["Live", "Synthetic demo"])
+        self.assertEqual([item["Case ID"] for item in time_to_route(combined.cases)], ["CASE-1"])
+
     def test_new_complaint_awaits_classification(self):
         data = build_dashboard([email()], [{"Case ID": "CASE-1"}], [])
         self.assertEqual(data.cases[0]["Status"], AWAITING)

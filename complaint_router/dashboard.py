@@ -64,6 +64,8 @@ def status_counts(cases):
 def time_to_route(cases):
     rows = []
     for case in cases:
+        if case.get("Source") == "Synthetic demo":
+            continue
         received = original_received(case)
         sent = [parsed_time(row.get("Sent Time")) for row in case.get("confirmed", [])]
         if received and sent and all(value is not None for value in sent) and min(sent) >= received:
@@ -287,6 +289,22 @@ def read_dashboard(service, workbook):
     return result
 
 
+def combine_dashboard_data(live, demo):
+    if {case["Case ID"] for case in live.cases} & {case["Case ID"] for case in demo.cases}:
+        raise DashboardReadError("Live and demo workbooks have overlapping case IDs.")
+    return DashboardData(
+        workbook=live.workbook,
+        refreshed_at=max(live.refreshed_at, demo.refreshed_at),
+        metrics={key: count + demo.metrics[key] for key, count in live.metrics.items()},
+        team_counts={key: count + demo.team_counts[key] for key, count in live.team_counts.items()},
+        cases=[{**case, "Source": source}
+               for dataset, source in ((live, "Live"), (demo, "Synthetic demo"))
+               for case in dataset.cases],
+        last_activity=latest_time([live.last_activity, demo.last_activity]),
+        missing_assignments=live.missing_assignments or demo.missing_assignments,
+    )
+
+
 def load_dashboard():
     from complaint_router.gmail_auth import SetupError
     from complaint_router.sheets_auth import connect, spreadsheet_id
@@ -308,9 +326,14 @@ def load_dashboard():
             except (ValueError, KeyError, TypeError):
                 raise DashboardReadError("Invalid dashboard service account JSON in hosting secrets.") from None
             service = build("sheets", "v4", credentials=credentials, cache_discovery=False)
-            return read_dashboard(service, workbook)
-        # Reuse read capability without OAuth prompts, token writes or writer locks.
-        return read_dashboard(connect(persist_token=False, allow_authorization=False), workbook)
+        else:
+            # Reuse read capability without OAuth prompts, token writes or writer locks.
+            service = connect(persist_token=False, allow_authorization=False)
+        live = read_dashboard(service, workbook)
+        demo_workbook = os.environ.get("DEMO_GOOGLE_SHEETS_SPREADSHEET_ID", "").strip()
+        if demo_workbook and demo_workbook != workbook:
+            return combine_dashboard_data(live, read_dashboard(service, demo_workbook))
+        return live
     except SetupError as error:
         raise DashboardReadError(str(error)) from None
 
