@@ -1,7 +1,6 @@
 """Local, read-only ResolveAI dashboard for Bank LLC's saved Sheets records."""
 
 from html import escape
-from hashlib import sha256
 import re
 import time
 
@@ -10,7 +9,7 @@ import streamlit as st
 from complaint_router.dashboard import (
     DashboardReadError, STATUSES, category_counts, complaint_category, complaint_subject,
     filter_cases, filter_complaints, load_dashboard, redact_addresses,
-    EASTERN, filter_case_scope, parsed_time, recent_activity, routing_label, time_to_route,
+    EASTERN, filter_case_scope, parsed_time, recent_activity, routing_label,
 )
 from complaint_router.routing_policy import TEAMS
 
@@ -39,11 +38,22 @@ st.markdown("""
 [class*="st-key-stat_"]:focus-within { outline:3px solid #545cce; border-radius:12px; }
 .st-key-complaints_panel, .st-key-case_detail { background:#fff; border:1px solid #d8e2ef;
   border-radius:14px; padding:18px; }
-.st-key-case_detail [data-testid="stText"] { white-space:pre-wrap; overflow-wrap:anywhere; }
+.st-key-case_detail [data-testid="stText"], .st-key-case_detail [data-testid="stText"] pre {
+  white-space:pre-wrap; overflow-wrap:anywhere; }
 .case-id { color:#4b5a70; font:12px ui-monospace,monospace; overflow-wrap:anywhere; }
 .case-action { background:#eaf1ff; color:#192c4b; padding:12px 14px; border-radius:9px; overflow-wrap:anywhere; }
 .team-load { display:flex; flex-wrap:wrap; gap:8px; }
 .team-load span { background:#e7edf7; color:#223653; padding:5px 10px; border-radius:7px; font-size:13px; }
+.case-row { margin:0; color:#182943; overflow-wrap:anywhere; line-height:1.45; }
+.case-row small { color:#4b5a70; }
+[class*="st-key-queue_case_"] button { justify-content:flex-start; text-align:left; }
+[class*="st-key-queue_case_"] button[kind="secondary"] { color:#3340a3; }
+[class*="st-key-queue_case_"] button p { overflow-wrap:anywhere; font-size:13px; }
+.triage { display:flex; flex-wrap:wrap; gap:8px; }
+.triage span { background:#eef2f8; color:#223653; border-radius:7px; padding:6px 9px; font-size:13px; }
+.triage .high { background:#ffe8e7; color:#892526; }
+.triage .medium { background:#fff2d9; color:#754b12; }
+.plan-heading { color:#182943; font-weight:650; }
 .queue-count { color:#4b5a70; font-size:13px; }
 .st-key-activity_feed button { text-align:left; justify-content:flex-start; height:auto; }
 @media(max-width:820px) {
@@ -79,35 +89,16 @@ def select_event(case_id):
     st.session_state.selected_case = case_id
 
 
-def render_activity_and_chart(cases):
-    import altair as alt
-
-    chart, activity = st.columns([1, 1], gap="large")
-    with chart:
-        st.subheader("Time to route · Live cases only")
-        values = time_to_route(cases)
-        if values:
-            plot = alt.Chart(alt.Data(values=values)).mark_bar(color="#545cce", cornerRadiusEnd=3).encode(
-                x=alt.X("Minutes to route:Q", title="Minutes to first confirmed assignment"),
-                y=alt.Y("Case ID:N", title=None, sort="-x", axis=alt.Axis(labelLimit=110)),
-                tooltip=["Case ID:N", "Team:N", alt.Tooltip("Minutes to route:Q", format=".2f")],
-            ).properties(height=max(180, min(360, len(values) * 30)))
-            st.altair_chart(plot)
-        else:
-            st.info("No valid first-assignment timing in this selection.")
-        st.caption("Original complaint receipt → first confirmed send. Updates do not restart the clock; missing or invalid timing is omitted.")
-    with activity:
-        with st.container(key="activity_feed"):
-            st.subheader("Recent activity")
-            events = recent_activity(cases)
-            for event in events:
-                when = parsed_time(event["time"]).astimezone(EASTERN).strftime("%b %d, %Y · %I:%M %p %Z")
-                label = f"{when} · {event['Event']}\n{event['Case ID']} · {event['Team']}"
-                st.button(label, key="activity_" + event["key"], on_click=select_event,
-                          args=(event["Case ID"],), width="stretch")
-            if not events:
-                st.info("No recorded activity in this selection.")
-            st.caption("Five latest saved receipt/send events. Select an event to open its case.")
+def render_activity(cases):
+    with st.container(key="activity_feed"):
+        events = recent_activity(cases)
+        for event in events:
+            when = parsed_time(event["time"]).astimezone(EASTERN).strftime("%b %d, %Y · %I:%M %p %Z")
+            label = f"{when} · {event['Event']}\n{event['Case ID']} · {event['Team']}"
+            st.button(label, key="activity_" + event["key"], on_click=select_event,
+                      args=(event["Case ID"],), width="stretch")
+        if not events:
+            st.info("No recorded activity in this selection.")
 
 
 def render_card(category, label, count, icon):
@@ -120,19 +111,11 @@ def render_card(category, label, count, icon):
         st.button(f"{label}: {count}", key="choose_" + key, on_click=choose_category, args=(category,), width="stretch")
 
 
-PAGE_SIZE = 12
-
-
-def select_queue_row(key, ids):
-    rows = st.session_state[key].selection.rows
-    if rows and 0 <= rows[0] < len(ids):
-        select_event(ids[rows[0]])
+PAGE_SIZE = 5
 
 
 def render_queue(cases, total):
     page_count = max(1, (len(cases) + PAGE_SIZE - 1) // PAGE_SIZE)
-    scope = tuple(case["Case ID"] for case in cases)
-    # Filter changes return to page one. Refreshes preserve the current page.
     filters = tuple(str(st.session_state.get(key)) for key in (
         "complaint_category", "complaint_search", "complaint_dates", "case_status_filter",
         "routing_team", "routing_status", "source_filter",
@@ -148,19 +131,19 @@ def render_queue(cases, total):
         page = 1
     offset = (page - 1) * PAGE_SIZE
     visible = cases[offset:offset + PAGE_SIZE]
-    if visible:
-        ids = scope[offset:offset + PAGE_SIZE]
-        key = "case_queue_" + sha256(repr(ids).encode()).hexdigest()
-        records = [
-            {"Complaint": redact_addresses(complaint_subject(case)), "Team": case["Team"],
-             "Routing": routing_label(case), "Source": case.get("Source", "Live")}
-            for case in visible
-        ]
-        st.dataframe(records, hide_index=True, width="stretch", key=key,
-                     column_config={"Complaint": st.column_config.TextColumn(width="large")},
-                     height="auto", on_select=lambda: select_queue_row(key, ids),
-                     selection_mode="single-row")
-    else:
+    for case in visible:
+        case_id = case["Case ID"]
+        with st.container(key="queue_case_" + case_id, border=True):
+            st.button(case_id, key="open_" + case_id, on_click=select_event,
+                      args=(case_id,), width="stretch",
+                      type="primary" if case_id == st.session_state.get("selected_case") else "secondary")
+            st.markdown(
+                f'<div class="case-row"><strong>{text(complaint_subject(case))}</strong><br>'
+                f'<small>{text(case["Team"])} · {text(routing_label(case))} · '
+                f'{text(case.get("Source", "Live"))}</small></div>',
+                unsafe_allow_html=True,
+            )
+    if not visible:
         st.info("No complaints match these filters.")
     st.markdown(
         f'<div class="queue-count">Showing {len(cases)} of {total} complaints'
@@ -171,7 +154,7 @@ def render_queue(cases, total):
 
 PLAN_HEADING = re.compile(
     r"(?im)^ *(What the evidence supports|What remains unverified|"
-    r"Actions the team can take now|What to verify|"
+    r"Read-only synthetic lookup evidence|Actions the team can take now|What to verify|"
     r"Only if the issue is confirmed after verification|"
     r"Draft customer reply[^:\n]*|Preventive recommendation|Cited record IDs) *: *"
 )
@@ -192,14 +175,20 @@ def render_plan(sections):
     with st.container(border=True):
         for heading, body in sections:
             if heading:
-                st.markdown(f"<strong>{text(heading)}</strong>", unsafe_allow_html=True)
-            st.text(body)
+                st.markdown(f'<div class="plan-heading">{text(heading)}</div>', unsafe_allow_html=True)
+            lines = re.split(r"\n(?= *[-•] | *\d+[.)] )", body)
+            if all(re.match(r"^ *(?:[-•]|\d+[.)]) ", line) for line in lines):
+                items = [re.sub(r"^ *(?:[-•]|\d+[.)]) +", "", line) for line in lines]
+                st.markdown("<ul>" + "".join(f"<li>{text(' '.join(item.split()))}</li>" for item in items) + "</ul>",
+                            unsafe_allow_html=True)
+            else:
+                st.text(body)
 
 
 def render_case_detail(case):
     st.subheader("Case detail")
     if case is None:
-        st.info("Select a row in the queue or use the case selector to open a complaint.")
+        st.info("Select a case ID in the queue to view its details.")
         return
 
     st.markdown(f'<div class="case-id">{text(case["Case ID"])}</div>', unsafe_allow_html=True)
@@ -210,19 +199,26 @@ def render_case_detail(case):
     if routing_label(case) == "Update pending":
         st.info("A newer follow-up is waiting. Earlier confirmed delivery remains in history.")
     st.caption(f"{case.get('Source', 'Live')} · {redact_addresses(case['Reason'])}")
+    if case["confirmed"] and case["Status"] != "Routed":
+        st.text(f"Last confirmed assignment: {case['confirmed'][-1]['Team']}")
 
     st.markdown("**Complaint summary**")
     st.text(redact_addresses(case["Summary"]) or "Not classified yet.")
     if case["Status"] == "Awaiting classification" and case["Summary"]:
         st.info("The saved summary predates a newer linked email awaiting classification.")
 
-    if case.get("Severity") or case.get("Potential Compliance Risk"):
-        st.markdown("**Triage**")
-        st.text(f"Severity: {redact_addresses(case.get('Severity') or 'Unknown')} · "
-                f"Potential compliance risk: {redact_addresses(case.get('Potential Compliance Risk') or 'Unknown')}")
-        st.text(f"Review required: {redact_addresses(case.get('Review Required') or 'Not recorded')}")
-        if case.get("Triage Reason"):
-            st.caption(redact_addresses(case["Triage Reason"]))
+    severity = str(case.get("Severity") or "Not recorded")
+    risk = str(case.get("Potential Compliance Risk") or "Not recorded")
+    review = str(case.get("Review Required") or "Not recorded")
+    st.markdown("**Triage**")
+    labels = (("Severity", severity), ("Potential compliance risk", risk), ("Review required", review))
+    st.markdown('<div class="triage">' + "".join(
+        f'<span class="{value.casefold() if value.casefold() in {"high", "medium"} else ""}">'
+        f'{label} <b>{text(value)}</b></span>' for label, value in labels
+    ) + '</div>', unsafe_allow_html=True)
+    if case.get("Triage Reason"):
+        with st.expander("Triage rationale"):
+            st.text(redact_addresses(case["Triage Reason"]))
 
     st.markdown("**Resolution plan**")
     plan = redact_addresses(case.get("Draft Resolution Plan") or "").strip()
@@ -234,15 +230,17 @@ def render_case_detail(case):
             st.text(f"Evidence lookup: {redact_addresses(case['Lookup Status'])}")
         if case.get("Cited Record IDs"):
             st.text(f"Cited records: {redact_addresses(case['Cited Record IDs'])}")
-        sections = plan_sections(plan)
+        sections = [(heading, body) for heading, body in plan_sections(plan)
+                    if heading.casefold() != "read-only synthetic lookup evidence"]
+        if not sections:
+            sections = [("", plan)]
         actions = next((body for heading, body in sections if heading.casefold() == "actions the team can take now"), "")
         first_action = re.split(r"\n(?= *[-•] | *\d+[.)] )", actions, maxsplit=1)[0]
         if first_action and case.get("Plan current"):
             first_action = re.sub(r"^ *(?:[-•]|\d+[.)]) +", "", first_action)
             st.markdown(f'<div class="case-action"><b>Suggested next action</b><br>{text(first_action)}</div>',
                         unsafe_allow_html=True)
-        with st.expander("Read resolution steps", expanded=True):
-            render_plan(sections)
+        render_plan(sections)
     else:
         st.caption("No resolution plan saved for this case.")
 
@@ -331,15 +329,12 @@ def dashboard():
             by_id = {case["Case ID"]: case for case in cases}
             if st.session_state.get("selected_case") not in by_id:
                 st.session_state.selected_case = None
-            selected = st.selectbox("Open case detail", list(by_id), index=None,
-                                    placeholder="Find a case by ID or subject", key="selected_case",
-                                    format_func=lambda case_id: f"{redact_addresses(complaint_subject(by_id[case_id]))} · {case_id}")
             render_queue(cases, counts["All"])
         with detail, st.container(key="case_detail"):
-            render_case_detail(by_id.get(selected))
+            render_case_detail(by_id.get(st.session_state.get("selected_case")))
 
-    with st.expander("Routing analytics and recent activity"):
-        render_activity_and_chart(cases)
+    with st.expander("Recent activity"):
+        render_activity(cases)
     with st.expander("Team routing overview"):
         st.caption("Workbook totals across all cases.")
         for column, (label, value) in zip(st.columns(4), data.metrics.items()):
