@@ -72,7 +72,8 @@ def time_to_route(cases):
         sent = [parsed_time(row.get("Sent Time")) for row in case.get("confirmed", [])]
         if received and sent and all(value is not None for value in sent) and min(sent) >= received:
             first = min(sent)
-            rows.append({"Case ID": case["Case ID"], "Minutes to route": (first - received).total_seconds() / 60,
+            rows.append({"Case ID": case["Case ID"], "First routed time": first,
+                         "Minutes to route": (first - received).total_seconds() / 60,
                          "Team": next(row["Team"] for row in case["confirmed"] if parsed_time(row.get("Sent Time")) == first)})
     return rows
 

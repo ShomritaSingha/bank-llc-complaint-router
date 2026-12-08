@@ -8,7 +8,7 @@ import streamlit as st
 from complaint_router.dashboard import (
     DashboardRefresh, STATUSES, category_counts, complaint_category, complaint_subject,
     filter_cases, filter_complaints, load_dashboard, redact_addresses,
-    EASTERN, filter_case_scope, parsed_time, recent_activity, routing_label,
+    EASTERN, filter_case_scope, parsed_time, recent_activity, routing_label, time_to_route,
 )
 from complaint_router.routing_policy import TEAMS
 
@@ -109,6 +109,10 @@ def render_card(category, label, count, icon):
 PAGE_SIZE = 5
 
 
+def step_page(delta):
+    st.session_state.queue_page += delta
+
+
 def render_queue(cases, total):
     page_count = max(1, (len(cases) + PAGE_SIZE - 1) // PAGE_SIZE)
     filters = tuple(str(st.session_state.get(key)) for key in (
@@ -121,7 +125,10 @@ def render_queue(cases, total):
     if st.session_state.get("queue_page", 1) > page_count:
         st.session_state.queue_page = page_count
     if page_count > 1:
-        page = st.number_input("Page", 1, page_count, step=1, key="queue_page")
+        previous, current, following = st.columns([1, 1, 1], vertical_alignment="bottom")
+        page = current.number_input("Page", 1, page_count, step=1, key="queue_page")
+        previous.button("Previous", disabled=page == 1, width="stretch", on_click=step_page, args=(-1,))
+        following.button("Next", disabled=page == page_count, width="stretch", on_click=step_page, args=(1,))
     else:
         page = 1
     offset = (page - 1) * PAGE_SIZE
@@ -270,6 +277,16 @@ def dashboard():
         st.info("Waiting for the first successful Sheets read.")
         st.button("Refresh", key="refresh", help="Check for a newer snapshot. Reads are shared and rate-limited.")
         return
+    queue_tab, routing_tab = st.tabs(["Complaints", "Routing activity"])
+    with queue_tab:
+        render_complaints(data)
+    with routing_tab:
+        render_latest_route(data.cases)
+    st.caption(f"Last successful data refresh: {data.refreshed_at} · Read-only Google Sheets view")
+    st.caption(f"Last recorded activity: {data.last_activity or 'None recorded'} · No worker heartbeat is available.")
+
+
+def render_complaints(data):
     if "complaint_category" not in st.session_state:
         st.session_state.complaint_category = "All"
     source_counts = {source: sum(case.get("Source", "Live") == source for case in data.cases)
@@ -328,8 +345,20 @@ def dashboard():
         for column, (team, count) in zip(st.columns(3), data.team_counts.items()):
             column.metric(team, count)
         st.caption("Confirmed assignments are counted once per case.")
-    st.caption(f"Last successful data refresh: {data.refreshed_at} · Read-only Google Sheets view")
-    st.caption(f"Last recorded activity: {data.last_activity or 'None recorded'} · No worker heartbeat is available.")
+
+
+def render_latest_route(cases):
+    st.subheader("Latest confirmed live assignment")
+    latest = max(time_to_route(cases), key=lambda row: (row["First routed time"], row["Case ID"]), default=None)
+    if latest is None:
+        st.info("No live case has a confirmed assignment with valid timing.")
+        return
+    when = latest["First routed time"].astimezone(EASTERN).strftime("%b %d, %Y · %I:%M %p %Z")
+    minutes = latest["Minutes to route"]
+    elapsed = f"{minutes * 60:.0f} sec" if minutes < 1 else f"{minutes:,.1f} min"
+    st.metric("Receipt to first confirmed team email", elapsed)
+    st.text(f"{latest['Case ID']} · {latest['Team']}")
+    st.caption(when)
 
 
 dashboard()
