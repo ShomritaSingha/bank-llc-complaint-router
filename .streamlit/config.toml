@@ -4,3 +4,10 @@ headless = true
 
 [browser]
 gatherUsageStats = false
+
+[theme]
+base = "light"
+primaryColor = "#17563b"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#eaf1eb"
+textColor = "#172f24"
