@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "customers": [
+    {"customer_id": "DEMO-CUST-001", "senders": ["card@example.com"], "verified_aliases": ["card-alias@example.com"]},
+    {"customer_id": "DEMO-CUST-002", "senders": ["loan@example.com"], "verified_aliases": []},
+    {"customer_id": "DEMO-CUST-003", "senders": ["deposit@example.com"], "verified_aliases": []},
+    {"customer_id": "DEMO-CUST-004", "senders": ["another@example.com"], "verified_aliases": []}
+  ],
+  "accounts": [
+    {"account_ref": "DEMO-CARD-1001", "customer_id": "DEMO-CUST-001", "product": "Credit card"},
+    {"account_ref": "DEMO-CARD-1002", "customer_id": "DEMO-CUST-001", "product": "Credit card"},
+    {"account_ref": "DEMO-ACCT-1003", "customer_id": "DEMO-CUST-001", "product": "Deposit account"},
+    {"account_ref": "DEMO-LOAN-1004", "customer_id": "DEMO-CUST-001", "product": "Personal loan"},
+    {"account_ref": "DEMO-LOAN-2002", "customer_id": "DEMO-CUST-002", "product": "Personal loan"},
+    {"account_ref": "DEMO-ACCT-3003", "customer_id": "DEMO-CUST-003", "product": "Deposit account"},
+    {"account_ref": "DEMO-CARD-4004", "customer_id": "DEMO-CUST-004", "product": "Credit card"}
+  ],
+  "records": [
+    {"record_id": "CARD-TXN-101", "account_ref": "DEMO-CARD-1001", "product": "Credit card", "record_type": "card_transactions", "date": "2026-12-03", "amount": "75.00", "currency": "USD", "merchant": "Demo Market", "status": "Posted"},
+    {"record_id": "CARD-TXN-102", "account_ref": "DEMO-CARD-1001", "product": "Credit card", "record_type": "card_transactions", "date": "2026-12-03", "amount": "75.00", "currency": "USD", "merchant": "Demo Market", "status": "Posted"},
+    {"record_id": "CARD-SHIP-103", "account_ref": "DEMO-CARD-1001", "product": "Credit card", "record_type": "card_shipments", "date": "2026-12-04", "status": "In transit", "estimated_delivery": "2026-12-09"},
+    {"record_id": "CARD-TXN-104", "account_ref": "DEMO-CARD-1001", "product": "Credit card", "record_type": "card_transactions", "date": "2026-12-02", "amount": "18.50", "currency": "USD", "merchant": "Demo Cafe", "status": "Posted"},
+    {"record_id": "CARD-TXN-105", "account_ref": "DEMO-CARD-1002", "product": "Credit card", "record_type": "card_transactions", "date": "2026-12-03", "amount": "24.00", "currency": "USD", "merchant": "Demo Transit", "status": "Posted"},
+    {"record_id": "LOAN-DUE-201", "account_ref": "DEMO-LOAN-2002", "product": "Personal loan", "record_type": "loan_payments", "date": "2026-12-01", "status": "Payment due"},
+    {"record_id": "LOAN-PMT-202", "account_ref": "DEMO-LOAN-2002", "product": "Personal loan", "record_type": "loan_payments", "date": "2026-11-30", "posted_date": "2026-12-02", "status": "Posted", "received_date": "2026-11-30"},
+    {"record_id": "LOAN-FEE-203", "account_ref": "DEMO-LOAN-2002", "product": "Personal loan", "record_type": "loan_fees", "date": "2026-12-02", "amount": "25.00", "currency": "USD", "status": "Assessed", "fee_type": "Late fee"},
+    {"record_id": "BANK-FEE-301", "account_ref": "DEMO-ACCT-3003", "product": "Deposit account", "record_type": "deposit_fees", "date": "2026-12-04", "amount": "12.00", "currency": "USD", "status": "Posted", "fee_type": "Monthly maintenance", "waiver_eligibility": "Unknown"},
+    {"record_id": "CARD-TXN-401", "account_ref": "DEMO-CARD-4004", "product": "Credit card", "record_type": "card_transactions", "date": "2026-12-03", "amount": "75.00", "currency": "USD", "merchant": "Demo Market", "status": "Posted"},
+    {"record_id": "CARD-TXN-106", "account_ref": "DEMO-CARD-1001", "product": "Credit card", "record_type": "card_transactions", "date": "2026-12-06", "amount": "180.00", "currency": "USD", "merchant": "Demo Electronics", "status": "Posted", "authorization": "Unknown"},
+    {"record_id": "CARD-TXN-107", "account_ref": "DEMO-CARD-1001", "product": "Credit card", "record_type": "card_transactions", "date": "2026-12-07", "amount": "62.00", "currency": "USD", "merchant": "Demo Pharmacy", "status": "Declined", "decline_reason": "Unknown"},
+    {"record_id": "BANK-FEE-104", "account_ref": "DEMO-ACCT-1003", "product": "Deposit account", "record_type": "deposit_fees", "date": "2026-12-04", "amount": "12.00", "currency": "USD", "status": "Posted", "fee_type": "Monthly maintenance", "waiver_eligibility": "Unknown"},
+    {"record_id": "LOAN-DUE-104", "account_ref": "DEMO-LOAN-1004", "product": "Personal loan", "record_type": "loan_payments", "date": "2027-01-05", "status": "Payment due", "incident_id": "LOAN-CYCLE-C001-2027-01"},
+    {"record_id": "LOAN-PMT-105", "account_ref": "DEMO-LOAN-1004", "product": "Personal loan", "record_type": "loan_payments", "date": "2027-01-04", "received_date": "2027-01-04", "posted_date": "2027-01-06", "status": "Posted", "incident_id": "LOAN-CYCLE-C001-2027-01"},
+    {"record_id": "LOAN-FEE-106", "account_ref": "DEMO-LOAN-1004", "product": "Personal loan", "record_type": "loan_fees", "date": "2027-01-06", "amount": "25.00", "currency": "USD", "status": "Assessed", "fee_type": "Late fee", "incident_id": "LOAN-CYCLE-C001-2027-01"},
+    {"record_id": "LOAN-DUE-107", "account_ref": "DEMO-LOAN-1004", "product": "Personal loan", "record_type": "loan_payments", "date": "2026-11-05", "status": "Payment due", "incident_id": "LOAN-CYCLE-C001-2026-11"},
+    {"record_id": "LOAN-PMT-108", "account_ref": "DEMO-LOAN-1004", "product": "Personal loan", "record_type": "loan_payments", "date": "2026-11-04", "received_date": "2026-11-04", "posted_date": "2026-11-06", "status": "Posted", "incident_id": "LOAN-CYCLE-C001-2026-11"},
+    {"record_id": "LOAN-FEE-109", "account_ref": "DEMO-LOAN-1004", "product": "Personal loan", "record_type": "loan_fees", "date": "2026-11-06", "amount": "25.00", "currency": "USD", "status": "Assessed", "fee_type": "Late fee", "incident_id": "LOAN-CYCLE-C001-2026-11"}
+  ]
+}

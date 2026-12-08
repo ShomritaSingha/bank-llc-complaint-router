@@ -13,9 +13,16 @@ from unittest.mock import Mock, patch
 
 from complaint_router.gmail_sender import GmailSender
 from complaint_router.classify_graph import build_handoff
+from complaint_router.classify import evidence_excerpts
 from complaint_router.intake_demo import demo_emails
+from complaint_router.intake import ProcessingError
 from complaint_router.sheets_store import CASES, LOG, SheetsStore, workbook_lock
 from complaint_router.worker import LazyIntake, poll, run_cycle, worker_command
+from complaint_router.worker_diagnostics import CycleCounts, safe_reason
+from complaint_router.sheets_requests import execute
+from test_sheets_requests import quota_error
+from test_assess import Assessor
+from test_classify import triage_output
 from test_routing import DeliveryGmail, DIRECTORY
 from test_sheets import ACCOUNT, FakeSheets
 
@@ -82,13 +89,20 @@ class Classifier:
             raise RuntimeError("fictional provider failure")
         return json.dumps({"product": "Credit card", "issue_type": "Payment problem",
                            "summary": "The customer reports an unposted payment and supplies linked evidence.",
-                           "evidence": emails[-1]["body"], "evidence_message_id": emails[-1]["message_id"]})
+                           "excerpt_id": evidence_excerpts(case_id, emails)[-1]["excerpt_id"], **triage_output()})
+
+    def triage(self, case_id, emails):
+        self.calls.append(case_id)
+        return json.dumps(triage_output())
 
 
 class WorkerCycleTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
+        dataset_patch = patch("complaint_router.assess.load_dataset", return_value=None)
+        dataset_patch.start()
+        self.addCleanup(dataset_patch.stop)
         self.api = FakeSheets()
         self.store = SheetsStore(self.api, "fictional-worker-workbook", Path(self.temp.name))
         self.store.init()
@@ -101,9 +115,11 @@ class WorkerCycleTests(unittest.TestCase):
         self.sender = GmailSender(self.delivery)
         self.intake = Intake()
         self.classifier = Classifier()
+        self.assessor = Assessor()
 
     def cycle(self):
-        return run_cycle(self.store, self.gmail, ACCOUNT, self.intake, lambda: self.classifier, self.sender)
+        return run_cycle(self.store, self.gmail, ACCOUNT, self.intake, lambda: self.classifier, self.sender,
+                         get_assessor=lambda: self.assessor)
 
     def case_id(self):
         return self.store.snapshot()[1][CASES][1][0]
@@ -121,10 +137,12 @@ class WorkerCycleTests(unittest.TestCase):
         graph.assert_called_once()
         self.intake.calls.clear()
         self.classifier.calls.clear()
+        self.assessor.calls.clear()
         full_fetches = self.gmail.full_fetches
         second = self.cycle()
         self.assertEqual((second["logged"], second["classified"], second["sent"], second["errors"]), (0, 0, 0, 0))
         self.assertEqual((self.intake.calls, self.classifier.calls), ([], []))
+        self.assertEqual(self.assessor.calls, [])
         self.assertEqual(self.gmail.full_fetches, full_fetches)
         self.gmail.emails.append(self.followup())
         third = self.cycle()
@@ -133,6 +151,60 @@ class WorkerCycleTests(unittest.TestCase):
         self.assertEqual(len(self.api.tabs[CASES]["rows"]), 2)
         self.assertEqual(len(self.delivery.sent), 2)
         self.assertTrue(str(self.delivery.sent[-1]["message"]["Subject"]).startswith("[Update] [" + permanent + "]"))
+        self.assertEqual(len(self.assessor.calls), 1)
+        self.assertIn("Proposed resolution — for team review", self.delivery.sent[-1]["message"].get_content())
+        self.assertIn("Draft customer reply", self.delivery.sent[-1]["message"].get_content())
+
+    def test_drafting_failure_holds_only_one_case_then_retries(self):
+        self.cycle()
+        permanent = self.case_id()
+        other = replace(self.complaint, message_id="other-new-case")
+        self.gmail.emails.extend([self.followup(), other])
+        self.assessor.fail_for.add(permanent)
+        old_draft = self.store.snapshot()[1][CASES][1][-3:]
+        counts = self.cycle()
+        self.assertEqual((counts["logged"], counts["assessed"], counts["sent"], counts["errors"]), (2, 1, 1, 1))
+        self.assertEqual(self.store.snapshot()[1][CASES][1][-3:], old_draft)
+        self.assertIn(("assessment", "Error", permanent), [entry[:3] for entry in counts.diagnostics])
+        self.assessor.fail_for.clear()
+        counts = self.cycle()
+        self.assertEqual((counts["logged"], counts["assessed"], counts["sent"], counts["errors"]), (0, 1, 1, 0))
+        self.assertTrue(str(self.delivery.sent[-1]["message"]["Subject"]).startswith("[Update]"))
+        self.assertEqual(self.cycle()["sent"], 0)
+
+    def test_backfilling_draft_for_already_routed_case_does_not_resend(self):
+        self.cycle()
+        rows = self.api.tabs[CASES]["rows"]
+        rows[1][rows[0].index("Draft Resolution Plan")] = ""
+        self.assessor.calls.clear()
+        counts = self.cycle()
+        self.assertEqual((counts["assessed"], counts["sent"], counts["errors"]), (1, 0, 0))
+        self.assertEqual(self.delivery.attempts, 1)
+
+    def test_failed_first_draft_never_sends_and_retry_sends_once(self):
+        self.assessor.assess = Mock(side_effect=RuntimeError("fictional draft failure"))
+        counts = self.cycle()
+        self.assertEqual((counts["logged"], counts["sent"], counts["errors"]), (1, 0, 1))
+        self.assertEqual(self.delivery.attempts, 0)
+        self.assessor = Assessor()
+        counts = self.cycle()
+        self.assertEqual((counts["logged"], counts["assessed"], counts["sent"], counts["errors"]), (0, 1, 1, 0))
+
+    def test_uncertain_draft_write_recovers_without_another_model_call(self):
+        original = self.assessor.assess
+        def lost_response(case):
+            result = original(case)
+            self.api.fail = "after"
+            return result
+        self.assessor.assess = lost_response
+        first = self.cycle()
+        self.assertEqual((first["sent"], first["errors"]), (0, 1))
+        self.assertTrue(self.store.pending.exists())
+        self.assertEqual(len(self.assessor.calls), 1)
+        second = self.cycle()
+        self.assertEqual((second["assessed"], second["sent"], second["errors"]), (0, 1, 0))
+        self.assertEqual(len(self.assessor.calls), 1)
+        self.assertEqual(self.delivery.attempts, 1)
 
     def test_failed_followup_classification_holds_old_result_until_next_cycle(self):
         self.cycle()
@@ -217,6 +289,117 @@ class WorkerCycleTests(unittest.TestCase):
         counts = self.cycle()
         self.assertEqual((counts["logged"], counts["sent"], counts["errors"]), (0, 1, 1))
 
+    def test_four_recipient_mismatches_are_review_not_errors_or_resends(self):
+        self.gmail.emails = [replace(self.complaint, message_id=f"complaint-{n}") for n in range(4)]
+        self.cycle()
+        # Reproduce the live symptom without exposing or using real recipients.
+        directory = self.api.tabs["Team Directory"]["rows"]
+        directory[1][1] = "changed@example.invalid"
+        self.intake.calls.clear()
+        self.classifier.calls.clear()
+        with redirect_stdout(io.StringIO()) as out:
+            result = poll(self.store, self.cycle, once=True)
+        self.assertEqual(result, 0)
+        self.assertIn("needs review: 4 | awaiting classification: 0 | errors: 0", out.getvalue())
+        self.assertEqual(out.getvalue().count("[routing] Needs review | case: CASE-"), 4)
+        self.assertIn("Recorded assignment differs from current case/directory", out.getvalue())
+        self.assertNotIn("changed@example.invalid", out.getvalue())
+        self.assertEqual(self.delivery.attempts, 4)
+        self.assertEqual((self.intake.calls, self.classifier.calls), ([], []))
+
+    def test_awaiting_classification_is_counted_separately(self):
+        self.cycle()
+        headers = self.api.tabs[CASES]["rows"][0]
+        self.api.tabs[CASES]["rows"][1][headers.index("Product")] = ""
+        with patch("complaint_router.worker.classify_cases", return_value=Counter()):
+            counts = self.cycle()
+        self.assertEqual((counts["awaiting"], counts["review"], counts["errors"]), (1, 0, 0))
+        self.assertIn(("routing", "Awaiting classification", self.case_id(),
+                       "Agent 2 classification is incomplete."), counts.diagnostics)
+        self.assertEqual(self.delivery.attempts, 1)
+
+    def test_stage_errors_are_sanitized_and_classification_holds_case(self):
+        self.cycle()
+        self.gmail.emails.append(self.followup())
+        marker = "fictional-private-body key-secret@example.invalid"
+        self.classifier.classify = Mock(side_effect=ProcessingError(marker))
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(poll(self.store, self.cycle, once=True), 1)
+        self.assertIn("[classification] Error | case: " + self.case_id(), out.getvalue())
+        self.assertIn("[routing] Held | case: " + self.case_id(), out.getvalue())
+        self.assertNotIn(marker, out.getvalue() + err.getvalue())
+        self.assertNotIn(self.followup().body, out.getvalue() + err.getvalue())
+        self.assertNotIn(self.followup().subject, out.getvalue() + err.getvalue())
+        self.assertEqual(self.delivery.attempts, 1)
+
+    def test_intake_and_routing_failure_diagnostics(self):
+        self.intake.decide = Mock(side_effect=RuntimeError("private fictional provider response"))
+        counts = self.cycle()
+        self.assertEqual(counts["errors"], 1)
+        self.assertEqual(counts.diagnostics[0][:3], ("intake", "Error", "-"))
+        self.assertNotIn("private fictional", str(counts.diagnostics))
+        self.intake = Intake()
+        self.cycle()
+        with patch("complaint_router.worker.run_routes", side_effect=OSError("private fictional request")):
+            counts = self.cycle()
+        self.assertEqual(counts["errors"], 1)
+        self.assertEqual(counts.diagnostics[0][:3], ("routing", "Error", "-"))
+        self.assertNotIn("private fictional", str(counts.diagnostics))
+
+    def test_uncertain_delivery_review_does_not_become_a_new_error_or_attempt(self):
+        self.delivery.fail = "before"
+        first = self.cycle()
+        self.assertEqual((first["review"], first["errors"]), (1, 1))
+        second = self.cycle()
+        self.assertEqual((second["review"], second["errors"]), (1, 0))
+        self.assertEqual(self.delivery.attempts, 1)
+
+    def test_one_sent_three_pending_resume_with_two_reads_and_no_duplicates(self):
+        self.gmail.emails = [replace(self.complaint, message_id=f"complaint-{n}") for n in range(4)]
+        self.cycle()
+        # Saved classifications: retain one confirmed assignment and leave three unsent.
+        self.api.tabs["Assignments"]["rows"] = self.api.tabs["Assignments"]["rows"][:2]
+        self.delivery.sent = self.delivery.sent[:1]
+        self.delivery.attempts = 1
+        self.intake.calls.clear()
+        self.classifier.calls.clear()
+        with patch.object(self.api, "get", wraps=self.api.get) as get, \
+             patch.object(self.api, "batchGet", wraps=self.api.batchGet) as batch:
+            counts = self.cycle()
+        self.assertEqual((counts["sent"], counts["errors"]), (3, 0))
+        self.assertEqual((get.call_count, batch.call_count), (1, 1))
+        self.assertEqual((self.intake.calls, self.classifier.calls), ([], []))
+        self.assertEqual(self.delivery.attempts, 4)
+        self.assertEqual(self.cycle()["sent"], 0)
+        self.assertEqual(self.delivery.attempts, 4)
+
+    def test_sheets_429_is_retried_without_resending_confirmed_assignment(self):
+        self.cycle()
+        batch = self.api.batchGet
+        def rate_limited(**kwargs):
+            request = batch(**kwargs)
+            result = request.execute()
+            request.execute.side_effect = [quota_error(), result]
+            return request
+        sleep = Mock()
+        with patch.object(self.api, "batchGet", side_effect=rate_limited), \
+             patch("complaint_router.sheets_store.execute", side_effect=lambda req, op: execute(req, op, sleep=sleep, jitter=lambda: 0)):
+            counts = self.cycle()
+        self.assertEqual((counts["sent"], counts["errors"]), (0, 0))
+        self.assertEqual(self.delivery.attempts, 1)
+        sleep.assert_called_once_with(2)
+
+    def test_sheets_429_exhaustion_stops_cycle_without_send(self):
+        self.cycle()
+        sleep = Mock()
+        with patch.object(self.api, "batchGet", return_value=Mock(execute=Mock(side_effect=quota_error()))), \
+             patch("complaint_router.sheets_store.execute", side_effect=lambda req, op: execute(req, op, sleep=sleep, jitter=lambda: 0)):
+            counts = self.cycle()
+        self.assertEqual((counts["sent"], counts["errors"]), (0, 1))
+        self.assertIn("spreadsheets.values.batchGet", str(counts.diagnostics))
+        self.assertEqual(sleep.call_count, 3)
+        self.assertEqual(self.delivery.attempts, 1)
+
     def test_worker_once_cli_then_idle_cli_constructs_no_model_clients(self):
         self.intake.client = Mock()
         self.classifier.client = Mock()
@@ -228,6 +411,7 @@ class WorkerCycleTests(unittest.TestCase):
                  patch("complaint_router.worker.SheetsStore", return_value=self.store), \
                  patch("complaint_router.intake_provider.GroqProvider", return_value=self.intake) as intake_factory, \
                  patch("complaint_router.classify.ClassifyProvider", return_value=self.classifier) as classify_factory, \
+                 patch("complaint_router.worker.AssessProvider", return_value=self.assessor) as assess_factory, \
                  redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
                 self.assertEqual(worker_command(once=True), 0)
             self.assertEqual(len(out.getvalue().splitlines()), 1)
@@ -235,6 +419,7 @@ class WorkerCycleTests(unittest.TestCase):
             if idle:
                 intake_factory.assert_not_called()
                 classify_factory.assert_not_called()
+                assess_factory.assert_not_called()
                 self.assertIn("assignments sent: 0", out.getvalue())
         self.assertEqual(self.delivery.attempts, 1)
 
@@ -281,3 +466,16 @@ class PollTests(unittest.TestCase):
         intake = LazyIntake(factory)
         intake.close()
         factory.assert_not_called()
+
+    def test_diagnostics_reject_untrusted_case_ids_and_exception_text(self):
+        counts = CycleCounts()
+        counts.report("classification", "Error", "CASE-123\nsecret", error=ProcessingError("private body"))
+        self.assertEqual(counts.diagnostics[0][2], "-")
+        self.assertNotIn("secret", str(counts.diagnostics))
+        self.assertNotIn("private body", str(counts.diagnostics))
+        error = RuntimeError("private request URL")
+        error.resp = Mock(status=403)
+        self.assertIn("HTTP 403", safe_reason(error))
+        self.assertNotIn("private request", safe_reason(error))
+        self.assertIn("verbatim quote", safe_reason(ProcessingError(
+            "Agent 2 evidence is not a verbatim quote from the cited linked email.")))

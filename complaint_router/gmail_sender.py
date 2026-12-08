@@ -75,6 +75,13 @@ def make_message(record):
     message.set_content(
         f"Hi {record['Team']},\n\nCase ID: {record['Case ID']}\nProduct: {record['Product']}\n"
         f"Issue: {record['Issue Type']}\nSummary: {record['Agent 2 Summary']}\n\n"
+        + (f"Severity: {record.get('Severity', 'Unknown')}\n"
+           f"Potential Compliance Risk: {record.get('Potential Compliance Risk', 'Unknown')}\n"
+           f"Review Required: {record.get('Review Required', 'Yes')}\n"
+           f"Triage Reason: {record.get('Triage Reason', 'Not yet recorded.')}\n"
+           "Triage flags only — not verified compliance findings.\n\n")
+        + ("Proposed resolution — for team review\n" + record["Draft Resolution Plan"] + "\n\n"
+           if record.get("Draft Resolution Plan") else "") +
         "Requested action: Please review this case and investigate the reported issue.\n\n"
         "Bank LLC Complaint Desk\n"
     )

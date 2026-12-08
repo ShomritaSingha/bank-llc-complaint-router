@@ -1,0 +1,36 @@
+[
+  {
+    "key": "unauthorized", "sender": "card@example.com", "product": "Credit card", "issue_type": "Reported unauthorized Electronics charge",
+    "subject": "Unauthorized $180 charge — Demo Electronics — December 6",
+    "body": "I did not authorize the $180 charge posted at Demo Electronics on December 6, 2026 on my Bank LLC credit card. Please investigate this charge. I have not received confirmation of a refund, dispute, or any other action.",
+    "record_type": "card_transactions", "search": {"amount": "180", "merchant": null, "start_date": null},
+    "expected_record_ids": ["CARD-TXN-106"], "team": "Card Services", "severity": "High", "risk": "High"
+  },
+  {
+    "key": "decline", "sender": "card@example.com", "product": "Credit card", "issue_type": "Reported Pharmacy purchase decline",
+    "subject": "$62 card purchase declined — Demo Pharmacy — December 7",
+    "body": "My $62 purchase at Demo Pharmacy was declined on December 7, 2026 on my Bank LLC credit card. Please check the decline reason. This is a separate incident from my Demo Electronics complaint; please open a new case.",
+    "record_type": "card_transactions", "search": {"amount": "62", "merchant": null, "end_date": ""},
+    "expected_record_ids": ["CARD-TXN-107"], "team": "Card Services", "severity": "Medium", "risk": "Medium"
+  },
+  {
+    "key": "maintenance", "sender": "card@example.com", "product": "Deposit account", "issue_type": "Reported monthly maintenance fee",
+    "subject": "$12 maintenance fee — December 4",
+    "body": "A $12 monthly maintenance fee posted to my Bank LLC deposit account DEMO-ACCT-1003 on December 4, 2026. Please review whether I qualify for a waiver. I have not received confirmation that a waiver or refund was applied.",
+    "record_type": "deposit_fees", "search": {"amount": "12"},
+    "expected_record_ids": ["BANK-FEE-104"], "team": "Banking Services", "severity": "Low", "risk": "Medium"
+  },
+  {
+    "key": "loan", "sender": "card@example.com", "product": "Personal loan", "issue_type": "Reported November loan late fee",
+    "subject": "$25 loan late fee — November 2026 payment",
+    "body": "My Bank LLC personal loan DEMO-LOAN-1004 payment was due November 5, 2026. Payment was received November 4 and posted November 6. A $25 late fee was assessed November 6. Please review the receipt and posting dates and whether the fee applies. I have not received confirmation of a waiver or refund.",
+    "record_type": "loan_payments_and_fees", "search": {"amount": "25", "start_date": "2026-11-01", "end_date": "2026-11-30"},
+    "expected_record_ids": ["LOAN-DUE-107", "LOAN-PMT-108", "LOAN-FEE-109"], "team": "Loan Servicing", "severity": "Medium", "risk": "Medium"
+  },
+  {
+    "key": "followup", "sender": "card@example.com",
+    "subject": "Follow-up to CASE_ID_FOR_DECLINE — $62 Demo Pharmacy decline",
+    "body": "Follow-up to CASE_ID_FOR_DECLINE: I am adding information about the same $62 purchase declined at Demo Pharmacy on December 7, 2026. I still do not know the decline reason. Please keep this with the same case. This is not a follow-up about the $180 Demo Electronics charge.",
+    "expected_record_ids": ["CARD-TXN-107"], "team": "Card Services"
+  }
+]

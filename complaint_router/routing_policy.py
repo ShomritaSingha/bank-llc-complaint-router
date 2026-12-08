@@ -1,9 +1,10 @@
 """Ordinary Python assignment policy. No language model dependencies."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import re
+from complaint_router.triage import email_triage
 
 TEAMS = {"Credit card": "Card Services", "Personal loan": "Loan Servicing", "Deposit account": "Banking Services"}
 
@@ -42,11 +43,14 @@ class Assignment:
     status: str = "Awaiting classification"
     reason: str = "Agent 2 classification is incomplete."
     notification_id: str = ""
+    resolution_plan: str = ""
+    triage: dict = field(default_factory=dict)
 
 
 def resolve(case, directory, workbook):
     item = Assignment(str(case.get("Case ID", "")), str(case.get("Product", "")),
                       str(case.get("Issue Type", "")), str(case.get("Agent 2 Summary", "")))
+    item.triage = email_triage(case)
     if not re.fullmatch(r"CASE-[A-Za-z0-9-]+", item.case_id):
         item.status, item.reason = "Needs review", "Missing or invalid permanent case ID."
         return item

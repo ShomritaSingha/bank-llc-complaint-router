@@ -23,3 +23,6 @@ include = ["complaint_router*"]
 
 [tool.poetry]
 packages = [{ include = "complaint_router" }]
+
+[tool.setuptools.package-data]
+complaint_router = ["fixtures/*.json"]
