@@ -224,6 +224,33 @@ class ReadOnlyTests(unittest.TestCase):
             self.assertTrue(app.warning)
         self.assertEqual(api.writes, [])
 
+    def test_queue_pages_combined_data_and_opens_saved_resolution(self):
+        from streamlit.testing.v1 import AppTest
+
+        api = fake_workbook()
+        summary = api.tabs["Complaint Summary"]["rows"]
+        summary[0].extend(["Draft Resolution Plan", "Assessed Message IDs", "Lookup Status", "Cited Record IDs"])
+        summary[1].extend(["Actions the team can take now:\n- Check the ledger.\n\nWhat to verify:\n- Posting date.",
+                           '["original"]', "Matched", "CARD-TXN-101"])
+        live = read_dashboard(api, "live")
+        demo = build_dashboard([], [case(f"DEMO-{index:03}") for index in range(250)], [], "demo")
+        data = combine_dashboard_data(live, demo)
+        with patch("complaint_router.dashboard.load_dashboard", return_value=data):
+            app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py")).run(timeout=20)
+            self.assertFalse(app.exception)
+            self.assertIn("Showing 251 of 251 complaints", " ".join(element.value for element in app.markdown))
+            app.number_input(key="queue_page").set_value(21).run()
+            self.assertIn("Rows 241–251", " ".join(element.value for element in app.markdown))
+            app.selectbox(key="source_filter").select("Live").run()
+            self.assertIn("Showing 1 of 251 complaints", " ".join(element.value for element in app.markdown))
+            app.selectbox(key="selected_case").select("CASE-1").run()
+            self.assertFalse(app.exception)
+            self.assertIn("Suggested next action", " ".join(element.value for element in app.markdown))
+            self.assertIn("Cited records: CARD-TXN-101", " ".join(element.value for element in app.text))
+            app.selectbox(key="source_filter").select("All sources").run()
+            self.assertEqual(app.number_input(key="queue_page").value, 1)
+        self.assertEqual(api.writes, [])
+
     def test_app_initial_read_failure_does_not_show_zero_metrics(self):
         from streamlit.testing.v1 import AppTest
 

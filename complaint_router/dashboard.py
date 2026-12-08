@@ -161,6 +161,12 @@ def unique_rows(rows, key, table):
         seen.add(value)
 
 
+CASE_DETAIL_FIELDS = (
+    "Severity", "Potential Compliance Risk", "Triage Reason", "Review Required",
+    "Draft Resolution Plan", "Assessed Message IDs", "Lookup Status", "Cited Record IDs",
+)
+
+
 def project_case(case, logs, history):
     case_id = case["Case ID"]
     emails = [row for row in logs if row.get("Linked Case ID") == case_id]
@@ -218,7 +224,9 @@ def project_case(case, logs, history):
                                              + [row.get("Received Time") for row in emails] + [row.get("Sent Time") for row in assignments]),
             "Status": status, "Reason": reason, "Evidence": case.get("Evidence", ""),
             "Evidence Message ID": case.get("Evidence Message ID", ""), "emails": emails,
-            "assignments": assignments, "confirmed": confirmed}
+            "assignments": assignments, "confirmed": confirmed,
+            "Plan current": bool(expected) and id_set(case.get("Assessed Message IDs")) == classified == expected,
+            **{field: case.get(field, "") for field in CASE_DETAIL_FIELDS}}
 
 
 @dataclass
@@ -257,7 +265,7 @@ def read_dashboard(service, workbook):
     specs = {
         "Email Log": ("Gmail Message ID", "Thread ID", "Received Time", "Subject", "Intake Decision", "Linked Case ID"),
         "Complaint Summary": ("Case ID", "Product", "Issue Type", "Agent 2 Summary", "Classified Message IDs",
-                              "Evidence", "Evidence Message ID", "Last Activity", "Opened Time", "Team", "Dept", "Department", "Assigned Team", "Status"),
+                              "Evidence", "Evidence Message ID", "Last Activity", "Opened Time", "Team", "Dept", "Department", "Assigned Team", "Status", *CASE_DETAIL_FIELDS),
         "Assignments": ("Case ID", "Classified Message IDs", "Team", "Delivery Status", "Gmail Sent-Message ID",
                         "Sent Time", "Reason", "Notification ID", "Is Update", "Product", "Issue Type", "Agent 2 Summary"),
     }
