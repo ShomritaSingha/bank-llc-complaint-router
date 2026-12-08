@@ -28,7 +28,7 @@ h1 { font-size: 2rem !important; margin-bottom: 0 !important; }
   display:flex; gap:16px; align-items:center; }
 .brand-name { font-size:27px; font-weight:750; letter-spacing:-.7px; line-height:1.15; }
 .brand-subtitle { color:#ceded2; font-size:13px; margin-top:5px; }
-.page-description { color:#607569; margin: 2px 0 24px; font-size:15px; }
+.page-description { color:#384e40; margin: 2px 0 24px; font-size:15px; }
 .stat-card { background:white; border:1px solid #d7e2d7; border-radius:14px; padding:22px 25px;
   height:132px; box-sizing:border-box; box-shadow:0 2px 5px #183d2a04; }
 .stat-card.total { background:#204d39; color:white; border-color:#204d39; }
@@ -44,29 +44,35 @@ h1 { font-size: 2rem !important; margin-bottom: 0 !important; }
   position:absolute; inset:0; z-index:2; margin:0; }
 [class*="st-key-stat_"] [data-testid="stButton"], [class*="st-key-stat_"] button { width:100%; height:132px; }
 [class*="st-key-stat_"] button { opacity:0; cursor:pointer; }
-[class*="st-key-stat_"]:focus-within { outline:3px solid #87a88a; border-radius:14px; }
+[class*="st-key-stat_"]:focus-within { outline:3px solid #17563b; border-radius:14px; }
 .st-key-complaints_panel, .st-key-case_detail { background:white; border:1px solid #d7e2d7;
   border-radius:14px; padding:23px; margin-top:20px; }
 .complaint-table { width:100%; border-collapse:collapse; font-size:14px; table-layout:fixed; margin-top:14px; }
-.complaint-table th { text-align:left; color:#647669; background:#f5f8f3; padding:13px 12px;
+.complaint-table th { text-align:left; color:#384e40; background:#f5f8f3; padding:13px 12px;
   border-bottom:1px solid #dfe7dd; font-size:12px; font-weight:650; }
 .complaint-table td { padding:16px 12px; border-bottom:1px solid #edf1eb; color:#304c3b; overflow-wrap:anywhere; }
 .complaint-table th:first-child { width:36%; } .complaint-table th:last-child { width:22%; }
 .case-reference { font-family:ui-monospace,monospace; font-size:12px; }
 .badge { display:inline-block; padding:5px 12px; border-radius:20px; font-size:12px; font-weight:650; white-space:nowrap; }
-.badge.credit { background:#e7efdf; color:#476138; } .badge.loan { background:#f7eedc; color:#8c682e; }
-.badge.banking { background:#e1edf0; color:#3c6875; } .badge.other { background:#ecefea; color:#667265; }
-.table-count { color:#778679; font-size:12px; padding-top:13px; }
+.badge.credit { background:#e7efdf; color:#476138; } .badge.loan { background:#f7eedc; color:#624411; }
+.badge.banking { background:#e1edf0; color:#254e59; } .badge.other { background:#ecefea; color:#374b39; }
+.table-count { color:#384e40; font-size:12px; padding-top:13px; }
 .status-strip { display:flex; flex-wrap:wrap; gap:18px; margin:22px 0 4px; color:#42614c; font-size:12px; }
 .status-group { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
 .status-group strong { margin-right:4px; }
 .status-count { background:#e0eadd; border:1px solid #d0dfcd; border-radius:18px; padding:5px 10px; }
-.badge.routed { background:#dcebdd; color:#2d693d; } .badge.pending { background:#fbefda; color:#8b662b; }
+.badge.routed { background:#dcebdd; color:#2d693d; } .badge.pending { background:#fbefda; color:#624411; }
 .complaint-table th:first-child { width:30%; } .complaint-table th:last-child { width:21%; }
 .st-key-activity_feed button { text-align:left; justify-content:flex-start; height:auto; min-height:62px; }
 [class*="st-key-queue_case_"] button { text-align:left; justify-content:flex-start; }
 .st-key-case_detail [data-testid="stText"] pre { white-space:pre-wrap; overflow-wrap:anywhere; }
 .complaint-table td:last-child .badge { white-space:normal; }
+[data-testid="stButton"] button { color:#172f24; background:#edf4ee; border:1px solid #526c59; }
+[data-testid="stButton"] button:hover, [data-testid="stButton"] button:active {
+  color:white; background:#204d39; }
+[data-testid="stButton"] button:disabled { color:#46534b; background:#e3e8e4; opacity:1; }
+[data-testid="stButton"] button p { color:inherit; }
+[data-testid="stCaptionContainer"] { color:#384e40; }
 @media(max-width:640px) {
   [data-testid="stMainBlockContainer"] { padding-left:16px; padding-right:16px; }
   [data-testid="stHorizontalBlock"] { flex-wrap:wrap; }
