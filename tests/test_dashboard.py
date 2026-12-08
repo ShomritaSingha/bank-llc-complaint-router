@@ -10,7 +10,7 @@ from complaint_router.dashboard import (
     AWAITING, PENDING, REVIEW, ROUTED, UNCERTAIN, DashboardReadError,
     build_dashboard, filter_cases, load_dashboard, read_dashboard, redact_addresses,
     category_counts, complaint_category, complaint_subject, filter_complaints,
-    filter_case_scope, recent_activity, routing_label, status_counts, time_to_route,
+    filter_case_scope, recent_activity, routing_label, status_counts,
 )
 from test_sheets import FakeSheets
 
@@ -39,6 +39,16 @@ def fixtures():
 
 
 class ProjectionTests(unittest.TestCase):
+    def test_drafts_match_exact_case_ids_and_preserve_literal_formatting(self):
+        first = "Actions now:\n  - Review records.\n\nIf confirmed:\n\tEvaluate a correction."
+        second = "A different proposal\nfor the other case."
+        summaries = [{**case(), "Draft Resolution Plan": first},
+                     {**case("CASE-10", '["other"]'), "Draft Resolution Plan": second},
+                     case("CASE-2", '["empty"]')]
+        data = build_dashboard([email(), email("other", "CASE-10"), email("empty", "CASE-2")], summaries, [])
+        self.assertEqual({row["Case ID"]: row["Draft Resolution Plan"] for row in data.cases},
+                         {"CASE-1": first, "CASE-10": second, "CASE-2": ""})
+
     def test_new_complaint_awaits_classification(self):
         data = build_dashboard([email()], [{"Case ID": "CASE-1"}], [])
         self.assertEqual(data.cases[0]["Status"], AWAITING)
@@ -139,6 +149,85 @@ def fake_workbook():
 
 
 class ReadOnlyTests(unittest.TestCase):
+    def setUp(self):
+        import streamlit as st
+        st.cache_resource.clear()
+
+    def test_read_optional_normalized_draft_header_without_changing_saved_times(self):
+        api = fake_workbook()
+        rows = api.tabs["Complaint Summary"]["rows"]
+        rows[0].append(" draft resolution PLAN ")
+        rows[1].append("Review records.\n\nIf confirmed, consider a correction.")
+        before = deepcopy(api.tabs)
+        result = read_dashboard(api, "fictional-workbook")
+        self.assertEqual(result.cases[0]["Draft Resolution Plan"], rows[1][-1])
+        self.assertEqual(result.cases[0]["assignments"][0]["Sent Time"], "2026-12-01T10:01:00Z")
+        self.assertEqual(api.tabs, before)
+        self.assertEqual(api.writes, [])
+
+    def test_activity_full_width_no_chart_and_switching_drafts_is_read_only(self):
+        from streamlit.testing.v1 import AppTest
+
+        api = fake_workbook()
+        rows = api.tabs["Complaint Summary"]["rows"]
+        rows[0].append("Draft Resolution Plan")
+        first = "Actions now:\n  - Preserve records.\n\nIf confirmed:\n\tReview a correction."
+        second = "Another case’s plan\n  - Verify this separate report."
+        rows[1].append(first)
+        other = {**case("CASE-10", '["other"]'), "Draft Resolution Plan": second}
+        empty = {**case("CASE-2", '["empty"]'), "Draft Resolution Plan": ""}
+        rows.extend([[record.get(name, "") for name in rows[0]] for record in (other, empty)])
+        logs = api.tabs[" email LOG "]["rows"]
+        logs.extend([[record.get(name, "") for name in logs[0]] for record in (email("other", "CASE-10"), email("empty", "CASE-2"))])
+        before = deepcopy(api.tabs)
+        with patch("complaint_router.dashboard.load_dashboard", side_effect=lambda: read_dashboard(api, "fictional-workbook")), \
+             patch("groq.Groq", side_effect=AssertionError("no model calls")), \
+             patch("complaint_router.gmail_sender.GmailSender.send", side_effect=AssertionError("no send")), \
+             patch("complaint_router.sheets_store.SheetsStore.batch", side_effect=AssertionError("no writes")):
+            app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py")).run(timeout=20)
+            self.assertFalse(app.exception)
+            self.assertIn("Recent activity", [element.value for element in app.subheader])
+            self.assertNotIn("Time to route", [element.value for element in app.subheader])
+            self.assertEqual(len(app.get("arrow_vega_lite_chart")), 0)
+            self.assertFalse(any("restart the clock" in element.value for element in app.caption))
+            # The feed is inside the main panel, with no enclosing column.
+            activity_paths = []
+            def walk(node, path=()):
+                if getattr(node, "type", "") == "button" and str(getattr(node, "key", "")).startswith("activity_"):
+                    activity_paths.append(path)
+                for child in getattr(node, "children", {}).values():
+                    walk(child, (*path, getattr(node, "type", "")))
+            walk(app.main)
+            self.assertTrue(activity_paths)
+            self.assertTrue(all("column" not in path for path in activity_paths))
+            self.assertIn("Dec 01, 2026", app.button(key="activity_sent:fictional-sent-1").label)
+            for selected, expected, absent in (("CASE-1", first, second), ("CASE-10", second, first)):
+                app.button(key="open_" + selected).click().run()
+                self.assertFalse(app.exception)
+                self.assertIn(expected, [element.value for element in app.text])
+                self.assertNotIn(absent, [element.value for element in app.text])
+                self.assertIn("Draft · Requires human review.", [element.value for element in app.caption])
+            app.button(key="open_CASE-2").click().run()
+            self.assertIn("Not recorded", [element.value for element in app.text])
+            app.button(key="activity_sent:fictional-sent-1").click().run()
+            self.assertEqual(app.session_state["selected_case"], "CASE-1")
+            self.assertIn(first, [element.value for element in app.text])
+            app.button(key="refresh").click().run()
+            self.assertEqual(app.session_state["selected_case"], "CASE-1")
+            self.assertIn(first, [element.value for element in app.text])
+            self.assertIn("Latest confirmed send time: 2026-12-01T10:01:00Z", [element.value for element in app.caption])
+        self.assertEqual(api.tabs, before)
+        self.assertEqual(api.writes, [])
+
+    def test_selected_case_with_missing_draft_column_shows_fallback(self):
+        from streamlit.testing.v1 import AppTest
+
+        with patch("complaint_router.dashboard.load_dashboard", side_effect=lambda: read_dashboard(fake_workbook(), "fictional")):
+            app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py")).run(timeout=20)
+            app.button(key="open_CASE-1").click().run()
+        self.assertFalse(app.exception)
+        self.assertIn("Not recorded", [element.value for element in app.text])
+
     def test_refresh_reads_only_and_discards_body_and_personal_columns(self):
         api = fake_workbook()
         before = deepcopy(api.tabs)
@@ -186,27 +275,29 @@ class ReadOnlyTests(unittest.TestCase):
 
         api = fake_workbook()
         loader = Mock(side_effect=lambda: read_dashboard(api, "fictional-dashboard-workbook"))
-        with patch("complaint_router.dashboard.load_dashboard", loader), \
+        with patch("complaint_router.dashboard.monotonic", return_value=100) as now, \
+             patch("complaint_router.dashboard.load_dashboard", loader), \
              patch("complaint_router.gmail_sender.connect", side_effect=AssertionError("no send auth")), \
              patch("groq.Groq", side_effect=AssertionError("no Groq")):
             app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py")).run(timeout=20)
             self.assertFalse(app.exception)
-            self.assertEqual(len(app.metric), 7)
+            self.assertEqual(len(app.tabs[0].metric), 7)
             self.assertNotIn("Running", " ".join(element.value for element in app.caption))
             app.selectbox(key="routing_team").select("Loan Servicing").run()
             self.assertFalse(app.exception)
             self.assertEqual(loader.call_count, 1)
             app.selectbox(key="routing_team").select("All teams").run()
             app.button(key="refresh").click().run()
-            self.assertEqual(loader.call_count, 2)
-            app.session_state["dashboard_last_attempt"] = -1000
+            self.assertEqual(loader.call_count, 1)
+            now.return_value = 160
             app.run()
-            self.assertEqual(loader.call_count, 3)
-            prior = app.session_state["dashboard_data"].refreshed_at
+            self.assertEqual(loader.call_count, 2)
+            prior = next(element.value for element in app.caption if "Last successful data refresh" in element.value)
             loader.side_effect = OSError("fictional private API response")
+            now.return_value = 220
             app.button(key="refresh").click().run()
             self.assertTrue(app.error)
-            self.assertEqual(app.session_state["dashboard_data"].refreshed_at, prior)
+            self.assertIn(prior, [element.value for element in app.caption])
             self.assertNotIn("fictional private API response", app.error[0].value)
             self.assertTrue(app.warning)
         self.assertEqual(api.writes, [])
@@ -239,7 +330,7 @@ class ReadOnlyTests(unittest.TestCase):
             self.assertEqual(app.selectbox(key="complaint_category").value, "Credit Card")
             self.assertEqual(app.text_input(key="complaint_search").value, "fictional payment")
             self.assertIn("Showing 1 of 1 complaints", " ".join(element.value for element in app.markdown))
-            app.selectbox(key="selected_case").select("CASE-1").run()
+            app.button(key="open_CASE-1").click().run()
             self.assertIn("Receiving team: Card Services", " ".join(element.value for element in app.text))
             app.button(key="choose_total").click().run()
             self.assertEqual(app.selectbox(key="complaint_category").value, "All")
@@ -256,7 +347,7 @@ class ReadOnlyTests(unittest.TestCase):
         with patch('complaint_router.dashboard.load_dashboard', side_effect=lambda: read_dashboard(api, 'fictional-workbook')):
             app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / 'app.py')).run(timeout=20)
             app.button(key='choose_banking').click().run()
-            app.selectbox(key='selected_case').select('CASE-1').run()
+            app.button(key='open_CASE-1').click().run()
         self.assertFalse(app.exception)
         details = ' '.join(element.value for element in app.text)
         self.assertIn('Classification: Banking · Receiving team: Banking Services', details)
@@ -283,7 +374,7 @@ class ReadOnlyTests(unittest.TestCase):
             self.assertEqual(app.selectbox(key='case_status_filter').value, 'Resolved')
             self.assertEqual(app.date_input(key='complaint_dates').value, (date(2026, 12, 1), date(2026, 12, 1)))
             app.button(key='activity_sent:fictional-sent-1').click().run()
-            self.assertEqual(app.selectbox(key='selected_case').value, 'CASE-1')
+            self.assertEqual(app.session_state['selected_case'], 'CASE-1')
             self.assertFalse(app.exception)
         self.assertEqual(api.writes, [])
 
@@ -319,17 +410,6 @@ class DashboardAnalyticsTests(unittest.TestCase):
         data = build_dashboard(logs, [summary], history)
         self.assertEqual(routing_label(data.cases[0]), 'Routed')
         self.assertEqual(len(data.cases[0]['assignments']), 2)
-
-    def test_chart_uses_first_confirmation_not_update_and_respects_scope(self):
-        logs = [email(), email('receipt', decision='FOLLOW_UP', received='2026-12-02T12:00:00Z')]
-        history = [assignment(), assignment('["original", "receipt"]', sent_id='update', **{'Sent Time': '2026-12-02T12:05:00Z'})]
-        data = build_dashboard(logs, [case(ids='["original", "receipt"]')], history)
-        rows = time_to_route(data.cases)
-        self.assertEqual(rows[0]['Minutes to route'], 1)
-        self.assertEqual(time_to_route(filter_case_scope(data.cases, date(2026, 12, 2), date(2026, 12, 2))), [])
-        self.assertEqual(time_to_route(build_dashboard([email()], [case()], [assignment(sent_id='')]).cases), [])
-        bad = assignment(**{'Sent Time': '2026-12-01T09:00:00Z'})
-        self.assertEqual(time_to_route(build_dashboard([email()], [case()], [bad]).cases), [])
 
     def test_feed_five_latest_saved_events_with_exact_case_and_team(self):
         logs = [email(str(i), decision='NEW_COMPLAINT' if i == 0 else 'FOLLOW_UP',

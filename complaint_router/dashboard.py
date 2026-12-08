@@ -1,9 +1,12 @@
 """Read-only dashboard projections. No agents, senders, workers or write paths."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from threading import Lock
+from time import monotonic
 from zoneinfo import ZoneInfo
 import json
+import os
 import re
 
 from complaint_router.routing_policy import TEAMS, normalized
@@ -18,6 +21,56 @@ STATUSES = (AWAITING, PENDING, ROUTED, REVIEW, UNCERTAIN)
 ELIGIBLE = ("NEW_COMPLAINT", "FOLLOW_UP")
 CATEGORIES = {"Credit card": "Credit Card", "Personal loan": "Loan", "Deposit account": "Banking"}
 EASTERN = ZoneInfo("America/New_York")
+
+
+def case_key(case):
+    return case.get("Case key", case["Case ID"])
+
+
+def source_label(case):
+    return case.get("Source", "Live")
+
+
+def time_to_route(cases):
+    """Synthetic assignment times never enter live performance measurements."""
+    values = []
+    for case in cases:
+        if source_label(case) != "Live":
+            continue
+        received = original_received(case)
+        originals = {row["Gmail Message ID"] for row in case.get("emails", []) if row.get("Intake Decision") == "NEW_COMPLAINT"}
+        first_sends = []
+        for row in case.get("confirmed", []):
+            flag = normalized(str(row.get("Is Update", "")))
+            if flag in ("yes", "true", "1") or str(row.get("Subject", "")).startswith("[Update]"):
+                continue
+            # Legacy rows without a send-kind marker are safe only when their
+            # recorded message set is the original complaint alone.
+            if not flag and id_set(row.get("Classified Message IDs")) != originals:
+                continue
+            sent = parsed_time(row.get("Sent Time"))
+            if sent is not None:
+                first_sends.append((sent, row))
+        if received and first_sends:
+            sent, assignment = min(first_sends, key=lambda pair: pair[0])
+            if sent < received:
+                continue
+            receipt = next(row["Received Time"] for row in case["emails"] if row.get("Intake Decision") == "NEW_COMPLAINT" and parsed_time(row.get("Received Time")) == received)
+            values.append({"Case ID": case["Case ID"], "Case key": case_key(case), "First routed time": sent,
+                           "Sent Time": assignment["Sent Time"], "Received Time": receipt, "Team": assignment["Team"],
+                           "Minutes to route": (sent - received).total_seconds() / 60})
+    return values
+
+
+def latest_live_route(cases):
+    return max(time_to_route(cases), key=lambda row: (row["First routed time"], row["Case key"]), default=None)
+
+
+def team_case_counts(cases):
+    counts = {team: set() for team in [*TEAMS.values(), "Unassigned"]}
+    for case in cases:
+        counts.get(case["Team"], counts["Unassigned"]).add(case_key(case))
+    return {team: len(ids) for team, ids in counts.items()}
 
 
 def original_received(case):
@@ -54,42 +107,32 @@ def status_counts(cases):
     groups = {"Case status": {"Open": set(), "Resolved": set()},
               "Routing": {"Awaiting routing": set(), "Routed": set(), "Needs review": set()}}
     for case in cases:
-        groups["Case status"][case.get("Case status", "Open")].add(case["Case ID"])
+        groups["Case status"][case.get("Case status", "Open")].add(case_key(case))
         label = routing_label(case)
         bucket = "Routed" if label == ROUTED else "Needs review" if label in (REVIEW, UNCERTAIN) else "Awaiting routing"
-        groups["Routing"][bucket].add(case["Case ID"])
+        groups["Routing"][bucket].add(case_key(case))
     return {group: {label: len(ids) for label, ids in counts.items()} for group, counts in groups.items()}
-
-
-def time_to_route(cases):
-    rows = []
-    for case in cases:
-        received = original_received(case)
-        sent = [parsed_time(row.get("Sent Time")) for row in case.get("confirmed", [])]
-        if received and sent and all(value is not None for value in sent) and min(sent) >= received:
-            first = min(sent)
-            rows.append({"Case ID": case["Case ID"], "Minutes to route": (first - received).total_seconds() / 60,
-                         "Team": next(row["Team"] for row in case["confirmed"] if parsed_time(row.get("Sent Time")) == first)})
-    return rows
 
 
 def recent_activity(cases, limit=5):
     events = {}
     for case in cases:
+        prefix = case_key(case) + ":" if source_label(case) != "Live" else ""
         for row in case.get("emails", []):
             if row.get("Intake Decision") not in ELIGIBLE:
                 continue
             timestamp = parsed_time(row.get("Received Time"))
             if timestamp:
-                key = "email:" + row["Gmail Message ID"]
+                key = prefix + "email:" + row["Gmail Message ID"]
                 events[key] = {"key": key, "time": timestamp.isoformat(), "Case ID": case["Case ID"], "Team": case["Team"],
-                               "Event": "Follow-up received" if row["Intake Decision"] == "FOLLOW_UP" else "Complaint received"}
+                               "Event": "Follow-up received" if row["Intake Decision"] == "FOLLOW_UP" else "Complaint received",
+                               "Case key": case_key(case), "Source": source_label(case)}
         for row in case.get("confirmed", []):
             timestamp = parsed_time(row.get("Sent Time"))
             if timestamp:
-                key = "sent:" + row["Gmail Sent-Message ID"]
+                key = prefix + "sent:" + row["Gmail Sent-Message ID"]
                 events[key] = {"key": key, "time": timestamp.isoformat(), "Case ID": case["Case ID"],
-                               "Team": row["Team"], "Event": "Assignment confirmed"}
+                               "Team": row["Team"], "Event": "Assignment confirmed", "Case key": case_key(case), "Source": source_label(case)}
     return sorted(events.values(), key=lambda event: (parsed_time(event["time"]), event["key"]), reverse=True)[:limit]
 
 
@@ -98,8 +141,8 @@ def complaint_category(case):
 
 
 def category_counts(cases):
-    counts = {"All": len({case["Case ID"] for case in cases})}
-    counts.update({label: len({case["Case ID"] for case in cases if complaint_category(case) == label})
+    counts = {"All": len({case_key(case) for case in cases})}
+    counts.update({label: len({case_key(case) for case in cases if complaint_category(case) == label})
                    for label in CATEGORIES.values()})
     return counts
 
@@ -119,6 +162,45 @@ def filter_complaints(cases, category="All", search=""):
 
 class DashboardReadError(Exception):
     """A safe setup/data error suitable for display without raw API responses."""
+
+    def __init__(self, message, *, status=None):
+        super().__init__(message)
+        self.status = status
+
+
+class DashboardRefresh:
+    """PR #8 pattern: one shared read-only snapshot, one reader, bounded cooldown."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._data = None
+        self._error = ""
+        self._next_read = 0.0
+        self._retry_delay = 60
+
+    def read(self, loader):
+        with self._lock:
+            if monotonic() < self._next_read:
+                return self._data, self._error
+            delay = 60
+            try:
+                data = loader()
+            except Exception as error:
+                status = getattr(error, "status", None) or getattr(getattr(error, "resp", None), "status", None)
+                if status == 429:
+                    delay = self._retry_delay
+                    self._retry_delay = min(300, delay * 2)
+                    self._error = f"Sheets read rate limit (HTTP 429). Retrying in about {delay} seconds."
+                elif isinstance(error, DashboardReadError):
+                    self._error = f"Sheets read failed: {error}"
+                else:
+                    detail = f"HTTP {status}" if isinstance(status, int) else type(error).__name__
+                    self._error = f"Sheets read failed ({detail}). Check existing authorization and configuration."
+            else:
+                self._data, self._error = data, ""
+                self._retry_delay = 60
+            self._next_read = monotonic() + delay
+            return self._data, self._error
 
 
 def parsed_time(value):
@@ -157,6 +239,10 @@ def unique_rows(rows, key, table):
         if not value or value in seen:
             raise DashboardReadError(f"{table} has a missing or duplicate {key}; review the saved data.")
         seen.add(value)
+
+
+CASE_DETAIL_FIELDS = ("Severity", "Potential Compliance Risk", "Review Required", "Triage Reason",
+                      "Draft Resolution Plan", "Assessed Message IDs", "Cited Record IDs", "Lookup Status", "Lookup Evidence")
 
 
 def project_case(case, logs, history):
@@ -216,6 +302,8 @@ def project_case(case, logs, history):
                                              + [row.get("Received Time") for row in emails] + [row.get("Sent Time") for row in assignments]),
             "Status": status, "Reason": reason, "Evidence": case.get("Evidence", ""),
             "Evidence Message ID": case.get("Evidence Message ID", ""), "emails": emails,
+            **{name: case.get(name, "") or "" for name in CASE_DETAIL_FIELDS},
+            "Plan current": bool(expected) and id_set(case.get("Assessed Message IDs")) == classified == expected,
             "assignments": assignments, "confirmed": confirmed}
 
 
@@ -228,6 +316,7 @@ class DashboardData:
     cases: list
     last_activity: str
     missing_assignments: bool = False
+    source_counts: dict = field(default_factory=dict)
 
 
 def build_dashboard(logs, summaries, assignments, workbook=""):
@@ -251,17 +340,22 @@ def build_dashboard(logs, summaries, assignments, workbook=""):
 def read_dashboard(service, workbook):
     """Only metadata/get operations; no recover/init/agents or send capability."""
     store = SheetsStore(service, workbook)
+    return _read_dashboard(store, workbook)
+
+
+def _read_dashboard(store, workbook):
     properties = store.metadata()
     specs = {
         "Email Log": ("Gmail Message ID", "Thread ID", "Received Time", "Subject", "Intake Decision", "Linked Case ID"),
         "Complaint Summary": ("Case ID", "Product", "Issue Type", "Agent 2 Summary", "Classified Message IDs",
-                              "Evidence", "Evidence Message ID", "Last Activity", "Opened Time", "Team", "Dept", "Department", "Assigned Team", "Status"),
+                              "Evidence", "Evidence Message ID", "Last Activity", "Opened Time", "Team", "Dept", "Department", "Assigned Team", "Status", *CASE_DETAIL_FIELDS),
         "Assignments": ("Case ID", "Classified Message IDs", "Team", "Delivery Status", "Gmail Sent-Message ID",
-                        "Sent Time", "Reason", "Notification ID", "Is Update", "Product", "Issue Type", "Agent 2 Summary"),
+                        "Sent Time", "Reason", "Notification ID", "Is Update", "Product", "Issue Type", "Agent 2 Summary", "Subject"),
     }
     tables = {}
+    titles = {}
     missing_assignments = False
-    for requested, names in specs.items():
+    for requested in specs:
         matches = [title for title in properties if normalized(title) == normalized(requested)]
         if len(matches) != 1:
             if not matches and requested == "Assignments":
@@ -269,8 +363,15 @@ def read_dashboard(service, workbook):
                 missing_assignments = True
                 continue
             raise DashboardReadError(f"{requested} tab is missing or ambiguous in the configured workbook.")
-        actual = matches[0]
-        rows = store.rows(actual, properties[actual])
+        titles[requested] = matches[0]
+    ranges = ["'" + title.replace("'", "''") + "'" for title in titles.values()]
+    result = store.api.values().batchGet(spreadsheetId=workbook, ranges=ranges,
+                                         valueRenderOption="FORMULA").execute().get("valueRanges", [])
+    if len(result) != len(titles):
+        raise DashboardReadError("Sheets returned an incomplete batch; no partial snapshot was published.")
+    for (requested, actual), value_range in zip(titles.items(), result):
+        names = specs[requested]
+        rows = value_range.get("values", [])
         if not rows:
             raise DashboardReadError(f"{requested} has no headers; complete setup separately.")
         headers = [normalized(name) for name in rows[0]]
@@ -287,6 +388,36 @@ def read_dashboard(service, workbook):
     return result
 
 
+def combine_dashboards(live, demo=None):
+    datasets = [("Live", live)] + ([("Synthetic demo", demo)] if demo is not None else [])
+    cases, sources, metrics = [], {}, dict.fromkeys(live.metrics, 0)
+    teams = dict.fromkeys(TEAMS.values(), 0)
+    for label, data in datasets:
+        sources[label] = len(data.cases)
+        for case in data.cases:
+            # Each workbook was joined independently by exact saved identifiers.
+            key = case["Case ID"] if label == "Live" else "synthetic:" + data.workbook + ":" + case["Case ID"]
+            cases.append({**case, "Source": label, "Case key": key})
+        for name, count in data.metrics.items():
+            metrics[name] += count
+        for team, count in data.team_counts.items():
+            teams[team] += count
+    return DashboardData(live.workbook, min(data.refreshed_at for _, data in datasets), metrics, teams, cases,
+                         latest_time([data.last_activity for _, data in datasets]),
+                         any(data.missing_assignments for _, data in datasets), sources)
+
+
+def read_source(service, workbook, label):
+    try:
+        return read_dashboard(service, workbook)
+    except DashboardReadError as error:
+        raise DashboardReadError(f"{label} workbook: {error}", status=error.status) from None
+    except Exception as error:
+        status = getattr(error, "status", None) or getattr(getattr(error, "resp", None), "status", None)
+        reason = f"HTTP {status}" if isinstance(status, int) else type(error).__name__
+        raise DashboardReadError(f"{label} workbook read failed ({reason}); no partial snapshot was published.", status=status) from None
+
+
 def load_dashboard():
     from complaint_router.gmail_auth import SetupError
     from complaint_router.sheets_auth import connect, spreadsheet_id
@@ -294,7 +425,15 @@ def load_dashboard():
     try:
         workbook = spreadsheet_id()
         # Reuse read capability without OAuth prompts, token writes or writer locks.
-        return read_dashboard(connect(persist_token=False, allow_authorization=False), workbook)
+        service = connect(persist_token=False, allow_authorization=False)
+        demo_id = os.environ.get("DEMO_GOOGLE_SHEETS_SPREADSHEET_ID", "").strip()
+        if demo_id and not re.fullmatch(r"[A-Za-z0-9_-]+", demo_id):
+            raise DashboardReadError("DEMO_GOOGLE_SHEETS_SPREADSHEET_ID is invalid.")
+        if demo_id == workbook:
+            raise DashboardReadError("Live and synthetic workbooks must be different; duplicate loading was prevented.")
+        live = read_source(service, workbook, "Live")
+        demo = read_source(service, demo_id, "Synthetic demo") if demo_id else None
+        return combine_dashboards(live, demo)
     except SetupError as error:
         raise DashboardReadError(str(error)) from None
 
