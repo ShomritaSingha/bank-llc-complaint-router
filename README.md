@@ -66,6 +66,36 @@ flowchart TD
 - **Case IDs link related emails.** A follow-up updates the original case, so it does not increase the unique complaint count.
 - **The worker and Streamlit run separately.** The dashboard reads saved records, so refreshing it never triggers a model call or resends an email.
 
+## Project outcomes and scale benchmarks
+
+ResolveAI demonstrated complaint intake, triage, assignment, and a draft resolution plan with cited records when matching evidence was available. The demo dashboard displayed 13 cases processed through the demo inbox and 250 synthetic cases. GitHub Actions verified [168 automated tests on Python 3.11 and 3.14](https://github.com/ShomritaSingha/bank-llc-complaint-router/actions/runs/48180134054) at commit `7dac4e2`.
+
+![Projected monthly staff time and capacity value, plus proposed routing, draft quality, and high-risk recall targets](docs/images/resolveai-scale-benchmarks.png)
+
+### Illustrative business case
+
+The model assumes 10,000 complaints per month, a reduction from 8 to 3 staff minutes per complaint, a loaded labor cost of $35 per hour, and $2,500 per month in operating costs. The 3-minute assumption includes human review, corrections, and exceptions.
+
+| Monthly measure | Projection |
+| --- | ---: |
+| Staff time freed | 833 hours |
+| Gross labor capacity value | $29,167 |
+| Operating costs | $2,500 |
+| Net capacity value | $26,667 |
+
+The capacity estimate uses unrounded hours. Cash savings would depend on how the freed capacity is used, for example to reduce overtime or contractor spend. These figures are planning assumptions pending pilot measurement.
+
+### Proposed pilot targets
+
+| Metric | Target or measurement |
+| --- | --- |
+| Correct team | At least 95% against staff-labeled cases. Report product and issue accuracy separately. |
+| Routing speed | At least 95% of eligible cases routed within five minutes, measured from receipt to first confirmed team email. |
+| Draft quality | At least 90% accepted without major edits. Audit cited records and unsupported claims. |
+| High-risk recall | At least 95% of staff-labeled high-risk cases flagged. Compare missed flags and misrouting across supported groups. |
+| Capacity under load | Test at twice observed peak volume and record how long the backlog takes to clear. |
+| Labor and customer outcomes | Compare staff minutes, cost per complaint, time to resolution, and customer satisfaction against a manual baseline. |
+
 ## macOS setup
 
 Install Python 3.10 or newer and Git first. Copy and paste these commands into
